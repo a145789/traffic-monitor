@@ -1,9 +1,8 @@
 //! WinHTTP 抓取与友好的中文错误映射。
-//!
-//! 元数据仍走 `fetch_url`（整包内存，上限仅 4KiB）；安装包走 `fetch_to_file`
-//!（固定缓冲复用，边读边写，上限 `INSTALLER_MAX_BYTES`），后者另接受一个由调用方
-//! 注入的取消谓词并在每个数据块判一次：取消走独立的 `FetchFileError::Cancelled`，
-//! 不与下载失败同义（否则会触发一次完整的第三方代理重下）。
+//! 元数据走 `fetch_url`（整包内存，上限仅 4KiB）；安装包走 `fetch_to_file`（固定缓冲复用、边读
+//! 边写，上限 `INSTALLER_MAX_BYTES`），后者另接受调用方注入的取消谓词并在每个数据块判一次：
+//! 取消走独立的 `FetchFileError::Cancelled`，不与下载失败同义（否则会触发一次完整的第三方代理
+//! 重下）。
 
 use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows::Win32::Networking::WinHttp::*;
@@ -58,9 +57,8 @@ fn friendly_error(op: &str, err: windows::core::Error) -> String {
     format!("{op}失败: {detail}")
 }
 
-/// 已验证 200 的 GET 响应：建连到验状态码全序列唯一实现于 `open`，
-/// 上限约束与分块读取唯一实现于 `for_each_chunk`，两抓取函数只提供消费闭包。
-/// `for_each_chunk` 按值收 `self`：响应流是单向抽干的一次性消费，编译期禁止二次读取。
+/// 已验证 200 的 GET 响应：建连到验状态码的唯一实现是 `open`，上限约束与分块读取的唯一实现是
+/// `for_each_chunk`，两抓取函数只提供消费闭包。按值收 `self` 表示响应流是一次性消费。
 struct HttpGet {
     handles: WinHttpHandles,
 }
@@ -259,22 +257,11 @@ pub(super) fn fetch_url(
 }
 
 /// 流式下载安装包：边 `WinHttpReadData` 边写文件。
-///
-/// 固定复用 `HTTP_READ_CHUNK_BYTES` 缓冲，全程累计字节数上限为 `max_response_bytes`
-///（不只信 `Content-Length`，以实际读到为准）；调用方传入的应是已用
-/// `create_new(true)` + `FILE_SHARE_READ` 建好的写锁文件。
-/// 本函数不产出校验结论：安装包是否可信的唯一裁决是锁定句柄的重算哈希
-///（`installer::fetch_verified_installer`），下载期不做第二份比对。
-/// 失败返回结构化错误：抓取段（建连/发送/接收/状态码/查询/读取/超限）为
-/// `Download`，写入段为 `Local`，取消为独立变体 [`FetchFileError::Cancelled`]。
-/// 文案均带中文 `op`，调用方按变体映射到回落决策，不要匹配文案猜来源。
-///
-/// 回落决策（按变体映射的唯一消费方是 `update::do_update_check`）：
-/// - `Download`：可回落第三方代理重下。
-/// - `Local`：本地故障（创建、流式写盘、锁定、锁柄重验），直接返回不再回落——
-///   否则持续的本地磁盘故障会为空耗整包流量再失败一次。哪些失败算本地由构造点
-///   表达（`installer::fetch_verified_installer` 自行构造 `Local`），不靠枚举名区分来源。
-/// - `Cancelled`：既不是网络失败也不是本地失败，不回落、不重试，调用方静默放弃。
+/// 固定复用 `HTTP_READ_CHUNK_BYTES` 缓冲，累计字节上限按实际读到为准（不只信 Content-Length）；
+/// 调用方应传入已用 `create_new(true)` + `FILE_SHARE_READ` 建好的写锁文件。本函数不产出校验
+/// 结论：安装包是否可信的唯一裁决是锁定句柄的重算哈希（`installer::fetch_verified_installer`）。
+/// 失败返回结构化错误：抓取段为 `Download`（可回落第三方代理重下），写入段为 `Local`（本地故障，
+/// 直接返回不再回落），取消为独立变体 `Cancelled`（不回落、不重试，调用方静默放弃）。文案均带中文 `op`，调用方按变体映射，不要匹配文案猜来源。
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum FetchFileError {
     Download(String),
@@ -284,9 +271,8 @@ pub(super) enum FetchFileError {
     Cancelled,
 }
 
-/// `should_continue` 由调用方注入（父进程存活判定），每个数据块判一次：
-/// 块大小固定为 [`HTTP_READ_CHUNK_BYTES`]，检查粒度即此；谓词返回 false 时
-/// 立即以 `Cancelled` 收尾，不再做任何网络或磁盘动作。
+/// `should_continue` 由调用方注入（父进程存活判定），每个数据块判一次（粒度即块大小）；返回
+/// false 时立即以 `Cancelled` 收尾，不再做任何网络或磁盘动作。
 pub(super) fn fetch_to_file(
     host: &str,
     path: &str,

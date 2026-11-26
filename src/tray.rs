@@ -36,8 +36,7 @@ thread_local! {
 pub fn create_tray_icon(hwnd: HWND) -> bool {
     let Ok(hinstance) = module_instance() else {
         diag!("创建托盘图标失败: 无法获取模块实例");
-        // 失败早退同样置空：返回 false 时 `TRAY_DATA` 必为空，不留旧句柄让
-        // 移除/重建路径误判图标仍在。
+        // 失败早退同样置空：返回 false 时 `TRAY_DATA` 必为空，不留旧句柄让移除/重建路径误判。
         TRAY_DATA.with(|t| *t.borrow_mut() = None);
         return false;
     };
@@ -54,9 +53,8 @@ pub fn create_tray_icon(hwnd: HWND) -> bool {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
-        // NOTIFYICON_VERSION_4 默认抑制标准悬浮提示（szTip 不显示），
-        // 必须同时置 NIF_SHOWTIP 才展示 tooltip；v4 又是右键菜单
-        // （WM_CONTEXTMENU 经 lParam 低字分发）所必需，二者缺一不可。
+        // NOTIFYICON_VERSION_4 默认抑制标准悬浮提示（szTip 不显示），必须同时置 NIF_SHOWTIP 才展示
+        // tooltip；v4 又是右键菜单（WM_CONTEXTMENU 经 lParam 低字分发）所必需，二者缺一不可。
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_SHOWTIP | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY,
         hIcon: hicon,
@@ -75,10 +73,9 @@ pub fn create_tray_icon(hwnd: HWND) -> bool {
         return false;
     }
 
-    // v4 语义是右键菜单（WM_CONTEXTMENU 经 lParam 低字分发）所必需；
-    // SETVERSION 失败时回调停留在 v0（右键发 WM_RBUTTONUP，菜单静默失灵）。
-    // 此处仅对瞬态失败同版本重试一次；旧 shell 不支持 V4 时仍会失败，
-    // 由 diag 留痕，不做版本降级（降级需连带处理 WM_RBUTTONUP，超出本轮范围）。
+    // v4 语义是右键菜单所必需；SETVERSION 失败时回调停留在 v0（右键发 WM_RBUTTONUP，菜单静默
+    // 失灵）。此处仅对瞬态失败同版本重试一次；旧 shell 不支持 V4 时仍会失败，由 diag 留痕，
+    // 不做版本降级（降级需连带处理 WM_RBUTTONUP）。
     if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid) }.as_bool() {
         diag!("托盘图标 NIM_SETVERSION 失败，重试一次");
         let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid) };
@@ -106,11 +103,10 @@ pub fn remove_tray_icon() {
 
 /// 托盘图标缺失时补建一次（恢复调度器每个周期调用）。
 ///
-/// `TRAY_DATA` 非空 ⟺ 图标存在（见 [`remove_tray_icon`]），它就是「是否需要补做」的
-/// 唯一真值源：非空直接返回，**不重复 `NIM_ADD`**（重复添加不会覆盖既有图标，只会
-/// 多出一个绑定同一窗口的图标）。返回 false 表示本轮真的尝试了补建且失败
-/// （`TRAY_DATA` 保持为空），由下个恢复周期继续补——托盘是唯一的 UI 入口，
-/// 没有图标时退出、开机自启、更新开关全部不可达，不能只等下一次 Explorer 重建。
+/// `TRAY_DATA` 非空 ⟺ 图标存在（见 [`remove_tray_icon`]），它就是「是否需要补做」的唯一真值源：
+/// 非空直接返回，**不重复 `NIM_ADD`**（重复添加不会覆盖既有图标，只会多出一个绑定同一窗口的
+/// 图标）。返回 false 表示本轮真的尝试了补建且失败，由下个恢复周期继续补——托盘是唯一的 UI
+/// 入口，没有图标时退出、开机自启、更新开关全部不可达，不能只等下一次 Explorer 重建。
 pub fn ensure_tray_icon(hwnd: HWND) -> bool {
     if TRAY_DATA.with(|t| t.borrow().is_some()) {
         return true;
@@ -119,9 +115,7 @@ pub fn ensure_tray_icon(hwnd: HWND) -> bool {
 }
 
 /// 只读观测托盘图标当前绑定的窗口（`#[cfg(test)]` 冒烟测试用，不暴露写入口）。
-///
-/// `Some(hwnd)` ⟺ 图标存在且回调落点是该窗口；重建前后对比它即验证托盘迁移
-/// （旧绑定残留到已销毁窗口 vs 新绑定的区分，见冒烟用例）。
+/// `Some(hwnd)` ⟺ 图标存在且回调落点是该窗口：重建前后对比它即可验证托盘迁移。
 #[cfg(test)]
 pub(crate) fn tray_owner() -> Option<HWND> {
     TRAY_DATA.with(|t| t.borrow().as_ref().map(|nid| nid.hWnd))
@@ -277,8 +271,8 @@ fn toggle_autostart() {
     if is_autostart_enabled() {
         reg_remove_value(REG_PATH_RUN, APP_NAME);
     } else if let Ok(exe_path) = std::env::current_exe() {
-        // OsString 直拼引号：不经 String 中转，安装目录含非 Unicode
-        // 可解码字符时自启项无损；读取侧（is_autostart_enabled）只判存在性，不动。
+        // OsString 直拼引号：不经 String 中转，安装目录含非 Unicode 可解码字符时自启项无损；
+        // 读取侧（is_autostart_enabled）只判存在性，不动。
         let mut quoted = std::ffi::OsString::from("\"");
         quoted.push(&exe_path);
         quoted.push("\"");

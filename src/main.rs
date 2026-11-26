@@ -73,10 +73,9 @@ static CURRENT_MAIN_HWND: AtomicHwnd = AtomicHwnd::new();
 /// 退出序列（托盘清理 + `PostQuitMessage`）只应执行一次。
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// 只读观测当前主窗口句柄（`#[cfg(test)]` 冒烟测试用，不暴露写入口）。
+/// 只读观测当前主窗口句柄（`#[cfg(test)]` 冒烟测试用）。
 ///
-/// 写方：启动路径与 `rebuild_main_window`（创建后存、重建时先取后存）；
-/// 读方：`live_main_hwnd`（附 `IsWindow` 校验后使用）与冒烟测试（断言重建换柄）。
+/// 写方：启动路径与 `rebuild_main_window`；读方：`live_main_hwnd` 与冒烟测试。
 /// 收敛：重建间隙为 `None`，由看门狗退避重试收敛到新句柄。
 #[cfg(test)]
 pub(crate) fn current_main_hwnd() -> Option<HWND> {
@@ -84,41 +83,37 @@ pub(crate) fn current_main_hwnd() -> Option<HWND> {
 }
 
 /// 启动参数一次性解析结果：`--quit` / `--check-update` / `--update-install` /
-/// `--manual` / 更新拉起标记 / 父身份绑定参数（`--parent-pid` 后的 PID 与
-/// `--parent-start` 后的 FILETIME）/ 安装交接载荷（`--installer-path`、
-/// `--installer-hash`、`--app-exe`）。
+/// `--manual` / 更新拉起标记 / 父身份绑定（`--parent-pid` 与 `--parent-start`）/
+/// 安装交接载荷（`--installer-path`、`--installer-hash`、`--app-exe`）。
 ///
-/// 单一事实来源：`main()` 只扫描一次 `args_os`。优先级由 `main()` 开头的
-/// 检查顺序钉死（`--quit` 先于 `--check-update` 先于 `--update-install`），
-/// 不再散落于多次线性扫描中。
+/// 单一事实来源：`main()` 只扫描一次 `args_os`；优先级由 `main()` 开头的检查
+/// 顺序钉死（`--quit` → `--check-update` → `--update-install`）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CliArgs {
     quit: bool,
     check_update: bool,
-    /// 安装交接副本模式：由更新协调者以临时目录里的自身副本 re-exec，
+    /// 安装交接副本模式：更新协调者以临时目录里的自身副本 re-exec，
     /// 携带下方三项载荷（见 `update::install_handoff_main`）。
     update_install: bool,
     manual: bool,
     relaunched_by_update: bool,
-    /// 父进程 PID；值为 `Option`：缺失或非数字时保持 `None`，子进程据此退化为
-    /// 「无父可查」（恒视为父进程仍在），而不是按「父已退出」误杀手工调用。
+    /// 父进程 PID；缺失或非数字时保持 `None`，子进程据此退化为「无父可查」
+    /// （恒视为父进程仍在），而不是按「父已退出」误杀手工调用。
     parent_pid: Option<u32>,
     /// 父进程创建时刻（`GetProcessTimes` 的 FILETIME）。只传 PID 不足以判定父身份：
     /// 长时间开机的机器上 PID 会被复用，必须靠创建时刻复核。
     parent_start: Option<u64>,
     /// 交接载荷：已校验安装包路径 / 期望 SHA-256（hex）/ 补拉起目标（主程序安装
-    /// 路径）。路径用 `OsString` 承载：不要求 UTF-8 可解码，非 Unicode 可表示的
-    /// 路径必须原样保留，有损中转会指向另一个路径。
+    /// 路径）。用 `OsString` 承载：非 Unicode 可表示的路径必须原样保留，有损中转
+    /// 会指向另一个路径。
     installer_path: Option<std::ffi::OsString>,
     installer_hash: Option<String>,
     app_exe: Option<std::ffi::OsString>,
 }
 
-/// 一次遍历解析启动参数。`args_os` 不要求参数为合法 Unicode，
-/// 含非 UTF-8/非 UTF-16 可表示字符的无关参数只会被忽略，不再 panic。
-/// 比较为精确匹配：`--quit=1` 这类缀接形式判否，与旧 `==` 语义一致；
-/// `--parent-pid` / `--parent-start` / 交接载荷三参数取紧随其后的一个参数为值，
-/// 值不合形状即当缺席。
+/// 一次遍历解析启动参数；无关参数即使非 Unicode 也只被忽略，不 panic。
+/// 比较为精确匹配：`--quit=1` 这类缀接形式判否；`--parent-pid` /
+/// `--parent-start` / 交接载荷三参数取紧随其后的一个参数为值，值不合形状即缺席。
 fn parse_cli_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> CliArgs {
     use std::ffi::OsStr;
     let mut cli = CliArgs::default();
@@ -143,7 +138,7 @@ fn parse_cli_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> CliArgs
             cli.installer_path = take_value_os(&mut args);
         } else if s == OsStr::new(crate::config::INSTALLER_HASH_ARG) {
             // 哈希是 ASCII hex，to_str 无损；与路径类载荷共用 take_value_os 的
-            // 「标志形态候选值不消费」语义，不复用父身份参数的十进制解析入口。
+            // 「标志形态候选值不消费」语义，不走十进制解析入口。
             cli.installer_hash =
                 take_value_os(&mut args).and_then(|value| value.to_str().map(str::to_string));
         } else if s == OsStr::new(crate::config::APP_EXE_ARG) {
@@ -153,12 +148,12 @@ fn parse_cli_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> CliArgs
     cli
 }
 
-/// 取当前标志紧随其后的一个参数值（`OsString`，不要求 UTF-8 可解码：交接载荷里的
-/// 路径可能含非 Unicode 可表示字符，有损中转会指向另一个路径）。
+/// 取当前标志紧随其后的一个参数值（`OsString`，不要求 UTF-8：路径可能含非 Unicode
+/// 可表示字符，有损中转会指向另一个路径）。
 ///
 /// 值不合形状（下一个参数本身是标志、或不存在）按缺席处理，且标志形态的候选值
-/// **不消费**：否则手打的 `--installer-path --app-exe x` 会把 `--app-exe` 吃掉，
-/// 静默改变后续参数的语义（理由同 [`take_parent_value`]）。
+/// **不消费**：否则 `--installer-path --app-exe x` 会吃掉 `--app-exe`（理由同
+/// [`take_parent_value`]）。
 fn take_value_os(
     args: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
 ) -> Option<std::ffi::OsString> {
@@ -176,8 +171,8 @@ fn take_value_os(
 /// 取父身份参数紧随其后的十进制值。
 ///
 /// 值不合形状（下一个参数本身是标志、非 UTF-8、或不是数字）一律按「参数缺席」处理，
-/// 子进程据此退化为「无父可查」而不是「父已退出」。标志形态的候选值**不消费**：
-/// 否则手打的 `--parent-pid --manual` 会把 `--manual` 吃掉，静默改变本次调用的语义。
+/// 子进程据此退化为「无父可查」。标志形态的候选值**不消费**：否则 `--parent-pid
+/// --manual` 会吃掉 `--manual`，静默改变本次调用的语义。
 fn take_parent_value<T: std::str::FromStr>(
     args: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
 ) -> Option<T> {
@@ -191,11 +186,10 @@ fn take_parent_value<T: std::str::FromStr>(
 
 /// `--quit` 入口：把退出请求交给现存实例的看门狗窗口。
 ///
-/// 必须查 `WATCHDOG_CLASS` 而不是 `WINDOW_CLASS`：主窗口嵌入任务栏后是
-/// `WS_CHILD` 跨进程子窗口，而 `FindWindowW` 只检索顶层窗口，正常嵌入状态下
-/// 查主窗口第一次必然 miss、随后的“消失轮询”也会立刻误判为已退出。看门狗是
-/// 唯一全生命周期不重建的顶层窗口，既是可被检索到的锚点，也负责在重建间隙
-/// （主窗口不存在时）自行完成退出序列。
+/// 必须查 `WATCHDOG_CLASS` 而不是 `WINDOW_CLASS`：主窗口嵌入任务栏后是 `WS_CHILD`
+/// 跨进程子窗口，而 `FindWindowW` 只检索顶层窗口——查主窗口必然 miss，「消失轮询」
+/// 也会立刻误判为已退出。看门狗是唯一全生命周期不重建的顶层窗口，既是检索锚点，
+/// 也在重建间隙（主窗口不存在时）自行完成退出序列。
 fn quit_existing_instance() {
     // WATCHDOG_CLASS 常量已含尾 NUL。
     let class_name: Vec<u16> = WATCHDOG_CLASS.encode_utf16().collect();
@@ -209,12 +203,10 @@ fn quit_existing_instance() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_USER_QUIT_REQUEST, WPARAM(0), LPARAM(0));
         }
-        // 轮询看门狗窗口消失即等价于进程退出：看门狗随进程结束而销毁，
-        // 中途被替换的可能性不存在（它不参与重建）。
-        // 超时/轮询与子进程 `wait_main_instance_gone` 共用
-        // MAIN_EXIT_WAIT_TIMEOUT_MS / MAIN_EXIT_POLL_INTERVAL_MS：两处都是
-        // “等主进程退净、上限 5 秒”，仅存在性探针不同（此处看门狗窗口消失，
-        // 对方单实例互斥量消失）；`installer.iss` 的 GracefulWaitTimeoutMs 同量级。
+        // 轮询看门狗窗口消失即等价于进程退出：看门狗随进程结束而销毁，且不参与重建。
+        // 超时/轮询与子进程 `wait_main_instance_gone` 共用同一对常量（都是「等主进程
+        // 退净、上限 5 秒」，仅存在性探针不同）；`installer.iss` 的
+        // GracefulWaitTimeoutMs 同量级。
         for _ in 0..(MAIN_EXIT_WAIT_TIMEOUT_MS / MAIN_EXIT_POLL_INTERVAL_MS) {
             std::thread::sleep(std::time::Duration::from_millis(MAIN_EXIT_POLL_INTERVAL_MS));
             let exist = unsafe { FindWindowW(class_pcw, PCWSTR(std::ptr::null())) };
@@ -225,25 +217,12 @@ fn quit_existing_instance() {
     }
 }
 
-/// 已提权实例的自去提权。返回 `true` 表示本进程必须退出：要么已经确认替代实例接管，
-/// 要么它本身就是重复启动（已有实例在跑）。
-///
-/// 背景：组件一旦以 high IL 运行，UIPI 会切断它与 explorer 之间**所有**需要窗口消息的
-/// 交互——`TaskbarCreated` 广播收不到（Explorer 重建后组件永久消失，AGENTS.md
-/// 「必须保留一个不嵌入、隐藏且比主窗口更稳定的顶层恢复接收者」这条同时失效）、
-/// `WM_SETTINGCHANGE` 收不到（主题自适应失效）、用户手敲 `--quit` 的 `PostMessageW`
-/// 被拦下且返回值被丢弃（静默无效）。而这个状态会**自续**：提权组件 re-exec 出的更新
-/// 子进程继承 token，安装器与它拉起的下一版组件一直是提权的；被旧版 `runas` 启动的
-/// 安装器拉起过一次的机器不会自行恢复。因此这里做**无条件**自检（不以
-/// `RELAUNCHED_BY_UPDATE_ARG` 为门）：那一版 `[Run]` 条目不带任何参数，更新交接拉起的
-/// 提权实例身上根本没有这个标记，只有无条件自检才能修复已经装了旧版的机器。
-///
-/// 调用位置刻意在单例锁**之前**：那时本进程还没持有互斥量，替代实例可以直接拿到锁，
-/// 「先放锁再拉起」的时序要求、以及它留下的第三方抢跑窗口，在结构上都不存在。
-///
-/// 中转只在「确定存在一个未提权的 shell 可以托付」时进行：中转失败或等不到替代实例
-/// 接管时本进程**继续以提权身份运行**（能力受损但仍然活着），下次启动再试——所以既不会
-/// 「为了去提权把组件弄丢」，也不会形成进程创建循环。
+/// 已提权实例的自去提权。返回 `true` 表示本进程必须退出（已接管，或本次本就是重复启动）。
+/// high IL 下 UIPI 切断与 explorer 所有需要窗口消息的交互（TaskbarCreated、WM_SETTINGCHANGE、
+/// `--quit` 的 PostMessageW），且该状态会**自续**（更新子进程继承提权 token），故这里做**无
+/// 条件**自检（旧版 `[Run]` 拉起的实例没有 `RELAUNCHED_BY_UPDATE_ARG` 标记），调用位置刻意在
+/// 单例锁**之前**——本进程尚未持锁，替代实例可直接拿到锁。
+/// 中转只在「确定存在未提权 shell 可托付」时进行；失败或等不到接管时**继续以提权身份运行**。
 fn de_elevate_self(relaunched_by_update: bool) -> bool {
     let elevated = match current_process_is_elevated() {
         Some(value) => value,
@@ -253,24 +232,22 @@ fn de_elevate_self(relaunched_by_update: bool) -> bool {
         }
     };
     if !elevated {
-        // 正向可观测点：由更新拉起且未提权，就是本条问题已修的现场证据（需用户开
-        // EnableDebugLog，见 util::log_event!）。
+        // 正向可观测点：由更新拉起且未提权，就是问题已修的现场证据（EnableDebugLog 下可见）。
         if relaunched_by_update {
             log_event!("完整性自检: 本次由更新拉起，未提权 (medium IL)");
         }
         return false;
     }
-    // 已提权且已有实例在跑：本次是重复启动。先探一次单例互斥量再决定要不要中转，否则会白拉
-    // 一个注定按重复实例退出的替代实例（多一次进程创建与竞态窗口）。直接让位退出，与
-    // `init_single_instance` 命中重复实例时的处置一致。
+    // 已提权且已有实例在跑：本次是重复启动。先探一次单例互斥量再决定是否中转，
+    // 否则会白拉一个注定按重复实例退出的替代实例（多一次进程创建与竞态窗口）。
+    // 直接让位退出，与 `init_single_instance` 命中重复实例时一致。
     if main_instance_exists() {
         log_event!("自去提权: 已有实例在跑，本次为重复启动，直接让位退出");
         return true;
     }
-    // 只有「存在一个未提权的 shell 可以托付」时才值得中转。explorer.exe 中转靠正在运行的
-    // shell 代为启动（见 relay_via_shell）；若承载任务栏的 shell 自己也是提权的，中转不会
-    // 降低完整性等级，白跑一趟，还可能让替代实例继续以提权身份启动并再次触发本函数——
-    // 正是要避免的循环。
+    // 只有「存在未提权 shell 可托付」时才值得中转：若承载任务栏的 shell 自身也是
+    // 提权的，中转不会降低完整性等级，还可能让替代实例继续提权启动并再次触发本函数
+    // ——正是要避免的循环。
     let Some(taskbar) = crate::window::get_taskbar_hwnd() else {
         log_event!("自去提权: 本进程已提权，但没有正在运行的 shell 可中转，维持现状");
         return false;
@@ -292,19 +269,11 @@ fn de_elevate_self(relaunched_by_update: bool) -> bool {
 }
 
 /// 经正在运行的 shell 以交互登录用户身份重新启动自己。
-///
-/// **不能**对自身直接 `ShellExecuteW("open", self)`：那会继承当前（提权）token，等于没去
-/// 提权。改传 `explorer.exe` + 自身路径：explorer 是单例，第二次调用会由既有 shell
-/// （medium IL、交互登录用户）代为启动目标，于是替代实例是 medium IL。这条依赖
-/// 「交互登录用户 = 目标用户」：标准用户 + 管理员凭据提升的场景下，经 explorer 中转能
-/// 回到交互用户，「以当前用户身份直接重启」不能。
-///
-/// 代价（知情取舍）：explorer 的命令行不把参数转交给目标程序，替代实例因此不带
-/// `RELAUNCHED_BY_UPDATE_ARG`，这一次「推迟首个自动检查周期」的优惠会丢失；影响面只是
-/// 提权实例去提权的这一次启动可能立刻做一次自动检查（无更新时静默）。
-///
-/// 返回值只说明 shell 接受了请求，不代表目标已经起来——是否真的接管由
-/// `wait_for_relayed_instance` 用互斥量这个客观事实判定。
+/// **不能**对自身直接 `ShellExecuteW("open", self)`：那会继承当前（提权）token。改传
+/// `explorer.exe` + 自身路径：explorer 是单例，既有 shell（medium IL、交互登录用户）会代为
+/// 启动目标。这依赖「交互登录用户 = 目标用户」，标准用户 + 管理员凭据提升时经 explorer 中转
+/// 才能回到交互用户。代价：explorer 不转发参数，替代实例不带 `RELAUNCHED_BY_UPDATE_ARG`，本次
+/// 丢失「推迟首个自动检查周期」的优惠（无更新时静默）。返回值只说明 shell 接受了请求；是否接管由调用方用互斥量判定。
 fn relay_via_shell() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         log_event!("自去提权: 无法获取自身路径");
@@ -313,8 +282,7 @@ fn relay_via_shell() -> bool {
     let exe_wide = os_to_wide(exe.as_os_str());
     let explorer_wide = to_wide("explorer.exe");
     // 参数串按宽字符直接拼（不经 `String`）：路径可能含非 Unicode 可解码字符，
-    // `display()` 会把它替换成 U+FFFD 从而指向另一个路径。引号必须有：默认安装目录
-    // `C:\Program Files\Traffic Monitor` 含空格，不引会被当成多个参数。
+    // `display()` 的 U+FFFD 替换会指向另一个路径。引号必须有：默认安装目录含空格。
     let mut params: Vec<u16> = Vec::with_capacity(exe_wide.len() + 2);
     params.push(u16::from(b'"'));
     params.extend_from_slice(&exe_wide[..exe_wide.len() - 1]);
@@ -336,16 +304,13 @@ fn relay_via_shell() -> bool {
     }
 }
 
-/// 获取单实例锁。已存在实例（重复启动）静默返回 None；锁创建本身失败弹框后
-/// 返回 None。两种情况 `main()` 都直接退出，与提取前的早退路径一一对应。
-///
-/// 判重协议本身收口在 `util::acquire_exclusive_mutex`（全项目唯一的 `CreateMutexW`
-/// 调用点）；本函数只保留「创建失败＝致命，弹框后退出」这一处置。
+/// 获取单实例锁。已存在实例（重复启动）静默返回 None；锁创建本身失败弹框后返回
+/// None。判重协议收口在 `util::acquire_exclusive_mutex`（全项目唯一的 `CreateMutexW`
+/// 调用点），本函数只保留「创建失败＝致命，弹框后退出」。
 fn init_single_instance() -> Option<crate::ffi_guard::MutexGuard> {
     crate::util::acquire_exclusive_mutex(crate::config::MUTEX_NAME, |_e| {
-        // 这一支到不了「已有实例」的情况（那支静默返回 None），所以文案不能写成
-        // 「程序已在运行」——那会把用户指向一个没有用的动作。只说创建失败与下一步；
-        // 「互斥量」是实现名词，用户无法据此行动，换成人话。
+        // 这一支到不了「已有实例」的情况（那支静默返回 None），文案不能写成
+        // 「程序已在运行」；「互斥量」是实现名词，换成人话。
         show_error("无法启动程序：创建单例锁失败，请重新启动程序；若反复出现请重启系统");
     })
 }
@@ -360,25 +325,22 @@ fn main() {
     // 必须在单例 Mutex 之前拦截 --check-update，否则子进程会被当作重复实例退出。
     if cli.check_update {
         // 调试日志开关要在第一处可能写日志的调用之前加载：互斥量创建失败只在这里留痕，
-        // 否则「更新总是 BUSY」在 debug.log 里查不到原因。subprocess_main 的既有步骤里
-        // 还会再加载一次，幂等，代价仅一次注册表读。
+        // 否则「更新总是 BUSY」在 debug.log 里查不到原因。后续加载幂等。
         refresh_debug_log_flag();
 
-        // 跨进程更新互斥：同一会话内只允许一个更新子进程。位置同样必须在
-        // 单例 Mutex 之前——本路径刻意不持有单例锁，两者是不同作用域的锁。
-        // guard 须活到进程结束：它是「本进程是唯一更新者」的存活证明。
+        // 跨进程更新互斥：同一会话内只允许一个更新子进程。位置必须在单例 Mutex
+        // 之前——本路径刻意不持有单例锁。guard 须活到进程结束：它是「本进程是唯一
+        // 更新者」的存活证明。
         let Some(_update_mutex) = acquire_update_mutex() else {
-            // 另一处更新子进程仍在跑（或互斥量创建失败，见 acquire_update_mutex）：
-            // BUSY 是「有效动作但非成功完成」的协议行，父侧据此不把这次结果记成
-            // 一次成功检查（冷却不被推进到 1 小时）。
+            // 另一处更新子进程仍在跑（或互斥量创建失败）：BUSY 是「有效动作但非成功
+            // 完成」的协议行，父侧据此不把这次结果记成成功检查（冷却不推进）。
             //
             // 写入结果**刻意**忽略：与 EXIT_MAIN 必须把写入结果传播给 R2 分支不同，
-            // 这条行发不出去时父进程多半也已消失，没有需要通知的对象。
+            // 这条行发不出去时父进程多半也已消失。
             let _ = emit_protocol_line("BUSY");
-            // 同样刻意不给用户任何提示（完整取舍见 update::update_check_worker 处的注释）：
-            // 手工 `--check-update --manual` 必须立即静默退出（RFC 验收场景 B），
-            // 自动检查必须静默，而改由本子进程替主进程弹框会把父进程的更新工作线程
-            // 阻塞到框被点掉，框本身还可能在主界面消失后成为孤儿框。
+            // 同样刻意不给用户任何提示（取舍见 update::update_check_worker）：手工
+            // `--check-update --manual` 必须立即静默退出，自动检查必须静默；改由本子
+            // 进程弹框会把父进程更新线程阻塞到框被点掉，框还可能成为孤儿。
             std::process::exit(0);
         };
         std::process::exit(subprocess_main(
@@ -389,16 +351,14 @@ fn main() {
     }
 
     // 必须在单例 Mutex 之前拦截 --update-install（与 --check-update 同一位置）：
-    // 交接副本刻意不持有单例锁——它若持锁，安装器 [Run] 拉起的新实例会被单例门
-    // 误判为重复实例退出，装完的组件就没了。
+    // 交接副本刻意不持有单例锁——否则安装器 [Run] 拉起的新实例会被单例门误判为
+    // 重复实例退出，装完的组件就没了。
     if cli.update_install {
-        // 调试日志开关要在第一处可能写日志的调用之前加载（与 --check-update 同理；
-        // install_handoff_main 内的再次加载幂等，代价仅一次注册表读）。
+        // 调试日志开关要在第一处可能写日志的调用之前加载（再次加载幂等）。
         refresh_debug_log_flag();
 
-        // 跨进程更新互斥不在这里申请：协调者此刻多半仍持有它（本进程刚启动，还没
-        // 等到协调者退出），提前申请只会拿到「已被占用」而让整段安装失去这层保护。
-        // install_handoff_main 在等到「协调者已退出」之后再申请，那时它是确定可得的。
+        // 跨进程更新互斥不在这里申请：协调者此刻多半仍持有它，提前申请只会拿到
+        // 「已被占用」。install_handoff_main 等到「协调者已退出」之后再申请，那时确定可得。
         std::process::exit(install_handoff_main(
             cli.installer_path,
             cli.installer_hash,
@@ -426,7 +386,7 @@ fn main() {
     };
 
     // 主进程常驻期间保持低内存优先级：内存紧张时 OS 优先回收本进程页面，
-    // 不影响 CPU 调度与核心选择；EcoQoS 仍只用于 --check-update 子进程。
+    // 不影响 CPU 调度；EcoQoS 仍只用于 --check-update 子进程。
     set_low_memory_priority();
 
     // 首个顶层窗口创建前禁用进程 IME，避免更新弹窗焦点回落触发第三方 TSF 常驻。
@@ -497,8 +457,8 @@ fn main() {
 
     if !bind_display_and_timers(hwnd) {
         show_error("创建监测定时器失败");
-        // 启动失败早退同样要归还已建资源：否则任务栏会留下悬空托盘图标直到
-        // 进程退出，渲染器持有的 GDI 资源也不会提前归还。
+        // 启动失败早退同样要归还已建资源：否则任务栏会留下悬空托盘图标直到进程退出，
+        // 渲染器持有的 GDI 资源也不会提前归还。
         remove_tray_icon();
         renderer::take_renderer();
         return;
@@ -527,9 +487,8 @@ fn main() {
 
     run_message_loop();
 
-    // 注销须针对当前主窗口：Explorer 重启重建后原局部 hwnd 已陈旧。
-    // 会话通知经状态位取当前注册句柄，重建路径已注销过的旧注册不会重复发；
-    // 电源/显示器订阅同理，三个句柄各自配对注销。
+    // 注销须针对当前主窗口：Explorer 重启重建后原局部 hwnd 已陈旧。会话通知经状态位
+    // 取当前注册句柄，重建路径已注销过的旧注册不会重复发；电源/显示器订阅同理。
     unregister_session_notification();
     unregister_power_notifications();
 
@@ -559,7 +518,7 @@ fn run_message_loop() {
 }
 
 /// 启动与 Explorer 重建共用的资源绑定尾段：托盘图标 → 渲染参数 → 窗口失效
-/// → 监测定时器。两条生命周期路径保持唯一实现，失败文案由各自调用方报告。
+/// → 监测定时器。两条生命周期路径共用唯一实现，失败文案由调用方报告。
 fn bind_display_and_timers(hwnd: HWND) -> bool {
     // 托盘为 best-effort：失败不阻断监测主功能，由 diag 留痕。
     if !create_tray_icon(hwnd) {
@@ -590,11 +549,10 @@ fn bind_display_and_timers(hwnd: HWND) -> bool {
 
 /// Explorer 重启后的主窗口完整重建。
 ///
-/// 不变量：任务栏销毁会级联销毁嵌入其中的跨进程子窗口（旧主窗口已死），
-/// 且 TaskbarCreated 广播只投递顶层窗口——因此重建只能由看门狗触发，
-/// 禁止把该处理挂回主窗口过程。所有绑定在旧 hwnd 上的资源
-/// （电源/会话通知、托盘、定时器）必须逐一重绑到新 hwnd；
-/// 网络采样由 WM_TIMER tick 携带的 hwnd 直接投递，无需重绑。
+/// 不变量：任务栏销毁会级联销毁嵌入其中的跨进程子窗口（旧主窗口已死），且
+/// TaskbarCreated 只投递顶层窗口——重建只能由看门狗触发，禁止把该处理挂回主窗口
+/// 过程。所有绑定在旧 hwnd 上的资源（电源/会话通知、托盘、定时器）必须逐一重绑到
+/// 新 hwnd；网络采样由 WM_TIMER tick 携带的 hwnd 直接投递，无需重绑。
 fn rebuild_main_window(watchdog: HWND) {
     invalidate_taskbar_cache();
 
@@ -616,10 +574,10 @@ fn rebuild_main_window(watchdog: HWND) {
     let hwnd = match create_main_window() {
         Ok(h) => h,
         Err(e) => {
-            // 重建失败不能就此收手：CURRENT_MAIN_HWND 已归零、托盘与定时器全无，
-            // 而 TaskbarCreated 不会有第二轮广播。转为看门狗上的退避重试直到成功；
-            // 只有失败序列的首次提示用户，后续重试静默（否则退化成弹窗风暴）。
-            // 判据须在武装之前读取：武装会改写重试间隔（属主在 `recovery`）。
+            // 重建失败不能就此收手：CURRENT_MAIN_HWND 已归零、托盘与定时器全无，而
+            // TaskbarCreated 不会有第二轮广播。转为看门狗上的退避重试直到成功；只有
+            // 失败序列的首次提示用户，后续重试静默（否则退化成弹窗风暴）。判据须在
+            // 武装之前读取：武装会改写重试间隔（属主在 `recovery`）。
             if rebuild_retry_idle() {
                 show_error(&format!("Explorer 重启后重建主窗口失败: {e}"));
             }
@@ -651,8 +609,8 @@ fn rebuild_main_window(watchdog: HWND) {
 
 /// 当前有效的主窗口句柄；无主窗口（重建间隙）或句柄已失效时返回 None。
 ///
-/// 所有跨消息/跨线程的控制动作都必须经此校验后使用句柄：Explorer 重建会替换
-/// 主窗口，任何快照下来的旧句柄都可能指向已销毁的窗口，向它投递消息会静默丢失。
+/// 所有跨消息/跨线程的控制动作都必须经此校验后使用句柄：任何快照下来的旧句柄都
+/// 可能在 Explorer 重建后指向已销毁的窗口，向它投递消息会静默丢失。
 pub(crate) fn live_main_hwnd() -> Option<HWND> {
     let hwnd = CURRENT_MAIN_HWND.load()?;
     // SAFETY: IsWindow 是纯查询，对陈旧句柄安全返回布尔，不解引用任何用户内存。
@@ -665,16 +623,11 @@ fn claim_exit_request(flag: &AtomicBool) -> bool {
 }
 
 /// 退出序列：清理托盘并结束消息循环。全仓唯一的退出收尾实现。
-///
-/// 幂等门收口在此：`EXIT_REQUESTED` 由 false 翻到 true 的那一次才执行。
-/// 主窗口过程的 `WM_CLOSE`（托盘菜单「退出」）、看门狗的退出请求与更新交接
-/// 三个入口共用这一份实现，「退出序列只执行一次」因此是代码事实而不是注释承诺，
-/// 退出语义也不会在多处漂移。
-///
-/// 看门狗**直接执行**退出序列而不转发给主窗口：转发只能确认「消息已入队」，无法
-/// 确认主窗口真的执行了——Explorer 崩溃会由 OS 级联销毁主窗口，队列里那条消息随之
-/// 消失。直接执行让幂等门恰好对应「退出序列已执行」这一不可逆事实，主窗口是否存在
-/// 都不影响退出，也就不存在「已置位却没退成、后续请求又被吞掉」的失效窗口。
+/// 幂等门收口在此：`EXIT_REQUESTED` 由 false 翻到 true 的那一次才执行。主窗口过程的 `WM_CLOSE`
+/// （托盘菜单「退出」）、看门狗的退出请求与更新交接三个入口共用这一份实现，「退出序列只执行
+/// 一次」因此是代码事实。
+/// 看门狗**直接执行**退出序列而不转发给主窗口：转发只能确认「消息已入队」，而 Explorer 崩溃
+/// 会由 OS 级联销毁主窗口、队列里那条消息随之消失。直接执行让幂等门恰好对应「退出序列已执行」这一不可逆事实，不存在「已置位却没退成」的失效窗口。
 pub(crate) fn begin_exit() {
     if !claim_exit_request(&EXIT_REQUESTED) {
         return;
@@ -687,10 +640,8 @@ pub(crate) fn begin_exit() {
     }
 }
 
-/// 看门狗完成退出序列：先撤销重建重试与恢复调度，再执行退出序列。
-///
-/// 退出在即，两者都已无意义：留着只会在 WM_QUIT 被处理前再造一个孤儿窗口
-/// 或再跑一轮恢复动作。
+/// 看门狗完成退出序列：先撤销重建重试与恢复调度（退出在即，留着只会在 WM_QUIT
+/// 被处理前再造孤儿窗口或再跑一轮恢复动作），再执行退出序列。
 fn finish_exit_from_watchdog(watchdog: HWND) {
     disarm_rebuild_retry(watchdog);
     disarm_recovery_timer(watchdog);
@@ -699,11 +650,10 @@ fn finish_exit_from_watchdog(watchdog: HWND) {
 
 /// 主题（浅色/深色）变更的共享处理：重算文字颜色并整幅重绘。
 ///
-/// 两个窗口过程共用：主窗口分支只在启动后、嵌入任务栏之前的窗口期可达
-/// （`SetParent` 之后它是 `WS_CHILD`，收不到 `HWND_BROADCAST` 顶层广播），
-/// 看门狗分支是嵌入后的常驻路径。启动后到嵌入前的短暂窗口期两者同为顶层，
-/// 一次广播会各处理一次——两次处理都是幂等的（重算颜色 + 置脏重绘），
-/// 代价只是一次多余重绘，因此不需要为去重引入新状态。
+/// 两个窗口过程共用：主窗口分支只在启动后、嵌入任务栏之前可达（`SetParent` 之后它
+/// 是 `WS_CHILD`，收不到 `HWND_BROADCAST`），看门狗分支是嵌入后的常驻路径。启动后
+/// 到嵌入前两者同为顶层，同一次广播会各处理一次——两次处理都是幂等的，代价只是一次
+/// 多余重绘，因此不需要为去重引入新状态。
 fn apply_theme_change(hwnd: HWND) {
     renderer::with_renderer(|r| r.update_text_color());
     unsafe {
@@ -739,17 +689,15 @@ pub extern "system" fn watchdog_wnd_proc(
         // 更新交接（子进程读到 EXIT_MAIN 后投递）：看门狗直接执行收尾语义。
         //
         // 不转发给主窗口：转发成功只代表消息已入队，检查/下载/确认弹窗期间若发生
-        // Explorer 重建，消息会随旧主窗口一起消失，UPDATE_IN_PROGRESS 无人复位，
-        // 后续所有检查被挡到进程重启。看门狗与主窗口同属 UI 消息循环线程，
-        // handle_update_action 的线程前提不变。
+        // Explorer 重建，消息会随旧主窗口消失，UPDATE_IN_PROGRESS 无人复位，后续所有
+        // 检查被挡到进程重启。看门狗与主窗口同属 UI 消息循环线程，线程前提不变。
         WM_USER_UPDATE_ACTION => {
             crate::update::handle_update_action();
             LRESULT(0)
         }
 
         WM_TIMER if wparam.0 == TIMER_ID_REBUILD_RETRY => {
-            // 重建间隙里主窗口不存在，本 tick 可能是唯一还活着的周期入口：顺带补齐
-            // 恢复调度的武装状态。
+            // 重建间隙里主窗口不存在，本 tick 可能是唯一还活着的周期入口：顺带补齐恢复调度武装。
             ensure_recovery_timer();
             rebuild_main_window(hwnd);
             LRESULT(0)
@@ -767,18 +715,17 @@ pub extern "system" fn watchdog_wnd_proc(
             if unsafe { is_immersive_color_set(lparam) } {
                 apply_theme_change_to_main();
             }
-            // 显示设置（分辨率/缩放）变更同样走这条顶层广播。主窗口嵌入后是 explorer
-            // 的跨进程子窗口，收不到广播、也收不到 WM_DPICHANGED，这里是它唯一能
-            // 「立刻」得知缩放变化的通道；周期 tick 的 DPI 探针是兜底。
+            // 显示设置（分辨率/缩放）变更同样走这条顶层广播。主窗口嵌入后是 explorer 的
+            // 跨进程子窗口，收不到广播、也收不到 WM_DPICHANGED——这里是它唯一「立刻」
+            // 得知缩放变化的通道；周期 tick 的 DPI 探针是兜底。
             if let Some(hwnd) = live_main_hwnd() {
                 sync_dpi(hwnd);
             }
             LRESULT(0)
         }
 
-        // 看门狗是常驻顶层窗口，DPI 变化时可能收到本消息（隐藏窗口是否收到由 OS
-        // 决定，故它只是加速通道，不能当唯一入口）。把 DPI 事务落到当前主窗口：
-        // 主窗口自身是跨进程子窗口，这条消息永远到不了它。
+        // 看门狗是常驻顶层窗口，DPI 变化时可能收到本消息（隐藏窗口是否收到由 OS 决定，
+        // 只是加速通道，不能当唯一入口）。主窗口自身是跨进程子窗口，这条消息到不了它。
         WM_DPICHANGED => {
             if let Some(hwnd) = live_main_hwnd() {
                 sync_dpi(hwnd);
@@ -796,7 +743,7 @@ pub extern "system" fn watchdog_wnd_proc(
 
 fn handle_timer(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     // 只要主窗口还有任何一个周期 tick 在跑，就顺带把恢复调度 tick 的武装状态补齐
-    // （已武装时是空操作）。没有它，启动期一次 `SetTimer` 失败会永久摘掉整条恢复路径。
+    // （已武装时是空操作）；否则启动期一次 `SetTimer` 失败会永久摘掉整条恢复路径。
     ensure_recovery_timer();
     match wparam.0 {
         TIMER_ID_INIT_TRIM => {
@@ -808,8 +755,8 @@ fn handle_timer(hwnd: HWND, wparam: WPARAM) -> LRESULT {
         TIMER_ID_FULLSCREEN => {
             if !is_suspended() {
                 // DPI 探针：嵌入后主窗口是任务栏的跨进程子窗口，收不到 WM_DPICHANGED，
-                // 显示设置（分辨率/缩放）变更只能靠周期探针发现并成对提交位图与几何。
-                // 放在挂起门内：挂起期间组件不可见，恢复后由 resync 重建的 tick 补上。
+                // 显示设置变更只能靠周期探针发现并成对提交位图与几何。放在挂起门内：
+                // 挂起期间组件不可见，恢复后由 resync 重建的 tick 补上。
                 sync_dpi(hwnd);
                 // 常驻 tick（三种非挂起状态下都存在）兼作嵌入自愈：嵌入失败后
                 // TaskbarCreated 不会再来，只能靠这里静默重试；重嵌入成功必须重绘，
@@ -824,8 +771,8 @@ fn handle_timer(hwnd: HWND, wparam: WPARAM) -> LRESULT {
         }
         TIMER_ID_NETWORK => {
             if !is_suspended() && !MONITOR_FULLSCREEN.load(Ordering::Acquire) {
-                // 1 Hz 的 DPI 探针是嵌入后缩放变化的主收敛路径（理由同上）。
-                // 必须在定位之前跑：它成功后位图与几何已一致，随后的定位才允许改尺寸。
+                // 1 Hz 的 DPI 探针是嵌入后缩放变化的主收敛路径。必须在定位之前跑：
+                // 它成功后位图与几何已一致，随后的定位才允许改尺寸。
                 sync_dpi(hwnd);
                 // 任务栏通知区域变化时，即使数值不变也必须刷新新位置的画布。
                 let position_changed = update_taskbar_position(hwnd);
@@ -887,27 +834,25 @@ pub extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         }
 
         WM_SETTINGCHANGE => {
-            // 只在启动后、嵌入任务栏之前的顶层窗口期可达；嵌入后由看门狗接收
-            // 顶层广播再落到本窗口（见 watchdog_wnd_proc）。
+            // 只在启动后、嵌入任务栏之前的顶层窗口期可达；嵌入后由看门狗接收顶层广播
+            // 再落到本窗口（见 watchdog_wnd_proc）。
             // SAFETY: OS 保证 lparam 指向 NUL 结尾宽字符串（或 null）。
             if unsafe { is_immersive_color_set(lparam) } {
                 apply_theme_change(hwnd);
             }
-            // 显示设置（分辨率/缩放）变更同样经 WM_SETTINGCHANGE 广播到达：这里
-            // 不区分广播的具体设置项，DPI 探针本身是廉价空操作，只在真的变了时重建。
+            // 显示设置变更同样经 WM_SETTINGCHANGE 广播到达：不区分具体设置项，DPI 探针
+            // 是廉价空操作，只在真的变了时重建。
             sync_dpi(hwnd);
             LRESULT(0)
         }
 
         WM_DPICHANGED => {
-            // 顶层窗口期（启动后、嵌入任务栏之前）由本分支处理。嵌入后主窗口是
-            // explorer 的跨进程子窗口，OS 只把本消息投递给顶层窗口——这条路径会
-            // 彻底失效，改由周期 tick 的 DPI 探针与看门狗的广播转发接管（见
+            // 顶层窗口期（启动后、嵌入任务栏之前）由本分支处理。嵌入后主窗口是 explorer 的跨进程子窗口，
+            // OS 只把本消息投递给顶层窗口——改由周期 tick 的 DPI 探针与看门狗的广播转发接管（见
             // `handle_timer` 与 `watchdog_wnd_proc`）。
-            //
-            // 返回 false 有两种含义：有效 DPI 未变（无需提交）或事务失败（脏位保持
-            // 置位，由周期探针与恢复调度器继续重试）。两种情况都不弹框——DPI 变更
-            // 本身就是重排，跨屏拖动时连环弹窗比错版更糟。
+            // 返回 false 有两种含义：有效 DPI 未变（无需提交）或事务失败（脏位保持置位，由周期探针
+            // 与恢复调度器继续重试）。两种情况都不弹框——DPI 变更本身就是重排，跨屏拖动时连环弹窗
+            // 比错版更糟。
             sync_dpi(hwnd);
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -915,17 +860,12 @@ pub extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             LRESULT(0)
         }
 
-        // 三类电源/会话通知的投递方式不同，但处理器都必须留在主窗口侧：
-        // - `PBT_POWERSETTINGCHANGE`（显示器开关 / 控制台显示状态）由
-        //   `RegisterPowerSettingNotification` 定向到注册 HWND，嵌入为跨进程子窗口
-        //   后仍直达；
-        // - APM 事件（`PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC`）本身是**顶层广播**，
-        //   只靠广播在嵌入后收不到，是靠 `RegisterSuspendResumeNotification` 的定向
-        //   订阅才在子窗口上可达的（见 `power::register_power_notifications`）；
-        // - `WM_WTSSESSION_CHANGE` 由 `WTSRegisterSessionNotification` 定向到本窗口。
-        // 共同理由是 `handle_power_broadcast` / `handle_session_change` 会把 hwnd 交给
-        // `sync_monitoring_timers`——监测定时器住在主 hwnd 上，搬到看门狗会让定时器
-        // 挂到错误的窗口（看门狗不是监测窗口）。
+        // 三类电源/会话通知的投递方式不同，处理器都必须留在主窗口侧：
+        // - `PBT_POWERSETTINGCHANGE` 由 `RegisterPowerSettingNotification` 定向到注册 HWND，嵌入为跨进程子窗口后仍直达；
+        // - APM 事件是**顶层广播**，嵌入后收不到，靠 `RegisterSuspendResumeNotification` 的定向
+        //   订阅才在子窗口上可达（见 `power::register_power_notifications`）；
+        // - `WM_WTSSESSION_CHANGE` 由 `WTSRegisterSessionNotification` 定向到本窗口；共同理由：处理器会
+        //   把 hwnd 交给 `sync_monitoring_timers`——监测定时器住在主 hwnd 上。
         WM_POWERBROADCAST => handle_power_broadcast(hwnd, wparam, lparam),
 
         WM_WTSSESSION_CHANGE => handle_session_change(hwnd, wparam),

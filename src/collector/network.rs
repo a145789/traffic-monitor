@@ -23,13 +23,10 @@ use crate::util::{diag, log_event};
 
 /// 允许统计的接口类型。数值取自 windows crate 的 `IpHelper`，勿在本文件手写。
 ///
-/// 除以太网/WiFi 外必须含蜂窝物理承载 `WWANPP`(243,GSM 系)/`WWANPP2`(244,CDMA 系)：
-/// 蜂窝上网设备（LTE/5G 模块）的流量由这两个类型的界面承载，漏放会让网速恒显示 0。
-/// 两者同为 NDIS 定义的物理承载类型，一并放行，不做「按设备代际挑单个类型」的取舍。
-///
-/// 刻意不含 `IF_TYPE_PPP`(23)：拨号/PPPoE 的 WAN Miniport 名字（如
-/// "WAN Miniport (PPPOE)"）含 "ppp" 子串，会先被 [`is_virtual_friendly_name`]
-/// 黑名单拦下，放行类型也无实际效果；该缺口需与黑名单策略一并决策。
+/// 除以太网/WiFi 外必须含蜂窝物理承载 `WWANPP`（GSM 系）/`WWANPP2`（CDMA 系）：LTE/5G 模块
+/// 的流量由这两个类型承载，漏放会让网速恒显示 0。两者同为 NDIS 定义的物理承载类型，一并放行。
+/// 刻意不含 `IF_TYPE_PPP`(23)：拨号/PPPoE 的 WAN Miniport 名字含 "ppp"，会先被
+/// [`is_virtual_friendly_name`] 黑名单拦下；该缺口需与黑名单策略一并决策。
 const SUPPORTED_IF_TYPES: [u32; 4] = [
     IF_TYPE_ETHERNET_CSMACD,
     IF_TYPE_IEEE80211,
@@ -83,11 +80,9 @@ pub(crate) fn sampling_history_len() -> usize {
     INTERFACE_HISTORY.with(|hist| hist.borrow().len())
 }
 
-/// 采样一次全网卡流量并更新速率状态；断网/恢复消息投递给调用方提供的
-/// 当前主窗口（UI 线程 WM_TIMER tick 携带的 hwnd，不存在陈旧句柄 tick）。
-///
-/// 仅由 UI 线程调用（与 `bind_display_and_timers` 同约束）：计数自增/清零与
-/// 退避边沿判定全在同一线程内完成，故可用 Relaxed 派生退避谓词。
+/// 采样一次全网卡流量并更新速率状态；断网/恢复消息投递给调用方提供的当前主窗口。
+/// 仅由 UI 线程调用：计数自增/清零与退避边沿判定全在同一线程内完成，故可用 Relaxed 派生
+/// 退避谓词。
 pub fn collect_network(hwnd: HWND) {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     // SAFETY: 成功时 OS 分配表，由 MibTable Drop → FreeMibTable 释放。
@@ -104,9 +99,8 @@ pub fn collect_network(hwnd: HWND) {
         let fell_back = fill_candidates(&mut current_data, table_wrapper.rows(), virtual_blacklist);
         report_zero_candidate_fallback(fell_back);
 
-        // 首 tick 基线不需要独立标志：历史表为空时 select_winner_interface 对每个
-        // LUID 都取不到历史并返回 (0, 0)，同时把本次数据写入历史——"无历史即零速"
-        // 是被单测钉死的唯一属主，此处不再维护平行的初始化状态。
+        // 首 tick 基线不需要独立标志：历史表为空时 select_winner_interface 对每个 LUID 都取不到
+        // 历史并返回 (0, 0)，同时写入本次数据——"无历史即零速"是被单测钉死的唯一属主。
         let now = Instant::now();
         let (best_speed_down, best_speed_up) = INTERFACE_HISTORY
             .with(|hist| select_winner_interface(&current_data, &mut hist.borrow_mut(), now));
@@ -129,20 +123,11 @@ pub fn collect_network(hwnd: HWND) {
 }
 
 /// 候选收集 + 「零候选救回」的唯一实现（纯函数：只写 `out`，便于离线单测）。
-///
-/// 两层判据的权责刻意不对称：类型白名单 + MAC 判据是**承重判据**（决定生死），
-/// 名字黑名单只是**偏好**。当承重判据确实存在 up 接口、但一张都没通过名字黑名单时，
-/// 退回忽略黑名单按承重判据选卡，返回 true。没有这条救回，虚拟化客户机（Hyper-V /
-/// VMware / VirtualBox 里唯一那张网卡名字必含 `hyper-v` / `vmware` / `vbox`）会恒为
-/// 0 B/s，还会被判成断网退避到 15 秒采样，且产品不带配置文件、用户无从自救。
-///
-/// 仍然只选一张、仍由 `select_winner_interface` 每周期独立择大：本函数只改候选集合的
-/// 构造，不改「同一周期同一张卡、不累加、不跨周期粘滞赢家」的既有不变量。
-///
-/// 救回刻意覆盖不到的边界：
-/// - 类型白名单或 MAC 判据本身误杀：救回走同一套判据，救不回来；
-/// - 被拉黑的接口并非唯一候选：按「仍有候选」不触发救回，此时显示的是那张通过筛选
-///   的卡（数字不完美，但不是 0）。
+/// 类型白名单 + MAC 是**承重判据**（决定生死），名字黑名单只是**偏好**：当承重判据确有 up
+/// 接口、但一张都没通过名字黑名单时，退回忽略黑名单选卡并返回 true，否则虚拟化客户机（唯一
+/// 网卡名字必含 `hyper-v` / `vmware` / `vbox`）会恒为 0 B/s 并被判成断网退避。仍只选一张、
+/// 仍由 `select_winner_interface` 每周期独立择大，不改「同一周期同一张卡、不累加、不跨周期
+/// 粘滞赢家」的不变量。类型/MAC 判据本身误杀救不回来；被拉黑接口并非唯一候选时不触发救回。
 fn fill_candidates(
     out: &mut HashMap<u64, (u64, u64)>,
     rows: &[MIB_IF_ROW2],
@@ -204,9 +189,8 @@ fn post_to_main(hwnd: HWND, msg: u32) {
 
 /// 类型白名单 + MAC 非零两道判据；虚拟网卡黑名单由调用方随后叠加。
 ///
-/// 两道过滤不可互相替代：黑名单是名字关键字启发式（见 [`is_virtual_friendly_name`]），
-/// 只认得已知虚拟设备名；类型白名单是显式的产品范围声明（仅统计实际承载流量的
-/// 物理接口类型），其增删须按类型逐个决策，不能靠名字兜底代替。
+/// 两道过滤不可互相替代：黑名单是名字关键字启发式，只认得已知虚拟设备名；类型白名单是显式的
+/// 产品范围声明，其增删须按类型逐个决策，不能靠名字兜底代替。
 fn is_valid_interface(row: &MIB_IF_ROW2) -> bool {
     if !SUPPORTED_IF_TYPES.contains(&row.Type) {
         return false;
@@ -216,18 +200,15 @@ fn is_valid_interface(row: &MIB_IF_ROW2) -> bool {
         return false;
     }
 
-    // 注意：此处故意不检查 HardwareInterface 标志位。
-    // 在 Hyper-V / WSL2 / Docker Desktop 环境下，物理网卡绑定到虚拟交换机后，
-    // 外网流量实际由 vEthernet 等虚拟网口承载，其 HardwareInterface 为 false。
-    // 若保留该检查，这些环境下网速将始终显示为 0。
-    // 虚拟网口的过滤现已交由 is_virtual_friendly_name 黑名单完成。
+    // 注意：此处故意不检查 HardwareInterface 标志位。Hyper-V / WSL2 / Docker Desktop 下物理
+    // 网卡绑定到虚拟交换机后，外网流量实际由 vEthernet 等虚拟网口承载，其 HardwareInterface
+    // 为 false；保留该检查会让这些环境网速恒为 0。虚拟网口过滤交由名字黑名单完成。
     true
 }
 
 /// 名字启发式：只作**偏好**，不单独决定生死。
-///
-/// 候选全灭时由 [`fill_candidates`] 的零候选救回忽略本表，因此这里的宽子串
-/// (`tap` / `ppp` / `vpn` 等) 即便误伤，也不会再让用户永久看到 0 B/s。
+/// 候选全灭时由 [`fill_candidates`] 的零候选救回忽略本表，故宽带子串（`tap`/`ppp`/`vpn` 等）
+/// 即便误伤，也不会再让用户永久看到 0 B/s。
 fn is_virtual_friendly_name(name: &str) -> bool {
     let name_lower = name.to_ascii_lowercase();
     name_lower.contains("virtual")
@@ -320,11 +301,9 @@ fn build_virtual_blacklist() -> Option<HashSet<u64>> {
     Some(blacklist)
 }
 
-/// 在 UI 线程上读取黑名单；过期时先就地重建缓存。判定与重建合并进单一可变
-/// 借用锁域，避免「条件内临时借用 + 块内 borrow_mut」依赖借用 drop 时序——
-/// 等价重构会变成运行时双重借用，在 `panic = "abort"` 下直接中止进程。
-///
-/// 闭包执行期间持有 `VIRTUAL_BLACKLIST` 的可变借用，闭包内禁止再次调用本函数。
+/// 在 UI 线程上读取黑名单；过期时先就地重建缓存。判定与重建合并进单一可变借用锁域，避免
+/// 「条件内临时借用 + 块内 borrow_mut」依赖借用 drop 时序——等价重构会变成运行时双重借用，
+/// 在 `panic = "abort"` 下直接中止进程。闭包执行期间禁止再次调用本函数。
 fn with_virtual_blacklist<R>(f: impl FnOnce(&HashSet<u64>) -> R) -> R {
     VIRTUAL_BLACKLIST.with(|cell| {
         let now = Instant::now();

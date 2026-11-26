@@ -1,13 +1,9 @@
-//! 全局运行状态（原子变量）。
-//!
-//! 与 `config.rs` 分离：config 存编译期常量，state 存运行时可变全局状态。
-//!
+//! 全局运行状态（原子变量）。config 存编译期常量，state 存运行时可变全局状态。
 //! ## 内存序约定
 //! - **Relaxed**：单写多读的展示/开关类字段，或同一线程内定时器读写。
 //! - **Acquire / Release / AcqRel**：跨线程握手（更新工作线程、句柄发布/订阅）。
 //!
-//! `SUSPEND_REASONS` 的位协议（fetch_or/fetch_and + AcqRel）已封装在
-//! [`SuspendReasons`] 的方法上，调用方不得绕过 API 直接操作内部原子量。
+//! `SUSPEND_REASONS` 的位协议（fetch_or/fetch_and + AcqRel）封装在 [`SuspendReasons`] 方法上，调用方不得绕过 API 直接操作原子量。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -31,8 +27,7 @@ impl SuspendReasons {
         self.0.load(Ordering::Acquire) != 0
     }
 
-    /// 单个原因位是否置位。恢复调度器按原因逐个自证/探测时用（比裸位集快照更窄，
-    /// 位协议仍只由本类型封装）。
+    /// 单个原因位是否置位。恢复调度器按原因逐个自证/探测时用；位协议仍只由本类型封装。
     pub fn is_set(&self, reason: u32) -> bool {
         self.0.load(Ordering::Acquire) & reason != 0
     }
@@ -44,9 +39,8 @@ impl SuspendReasons {
 
     /// 清除一个暂停原因，返回清除前的位集（与 [`SuspendReasons::suspend`] 对称）。
     ///
-    /// 「本次调用是否真的构成恢复边沿」这个事实由属主在此给出：调用方读返回值里本
-    /// 原因位是否还在即可，不必自己另取快照重算。对已清除的位重复调用幂等，此时返回
-    /// 的位集不含该位（即 `previous & reason == 0`）。
+    /// 「本次是否真的构成恢复边沿」由属主在此给出：调用方读返回值里本原因位是否还在即可。
+    /// 对已清除的位重复调用幂等，此时 `previous & reason == 0`。
     pub fn resume(&self, reason: u32) -> u32 {
         self.0.fetch_and(!reason, Ordering::AcqRel)
     }
@@ -59,19 +53,12 @@ pub static SUSPEND_REASONS: SuspendReasons = SuspendReasons::new();
 /// 读写：Acquire / Release（定时器与全屏检测）。
 pub static MONITOR_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
-/// DPI 资源重建失败后置位：窗口几何与渲染器位图/字体可能不一致，须由 DPI 事务
-/// 重试（见 `recovery::recover_dpi`）。
-///
-/// 唯一真值源，归属明确：
-/// - 置位（2 处）：`recovery::sync_dpi` 发现位图 DPI 落后于有效 DPI 时、
-///   `bind_display_and_timers` 的启动/重建失败分支。
-/// - 清位（1 处）：DPI 事务四步全部成功之后，`recover_dpi` 内。
-/// - 读（3 处）：`sync_dpi` 的入口门、`recover_dpi` 的调用前提、
-///   `window::update_taskbar_position` 的尺寸锁定（脏位期间只改位置、不改尺寸、
-///   不提交位置缓存）。
-///
-/// 读写：Release / Acquire。写读虽同在 UI 线程（主窗口过程与看门狗过程同属一个
-/// 消息循环线程），但两者经消息循环可见，保持与 `MONITOR_FULLSCREEN` 一致的内存序。
+/// DPI 资源重建失败后置位：窗口几何与渲染器位图/字体可能不一致，须由 DPI 事务重试
+/// （见 `recovery::recover_dpi`）。
+/// 唯一真值源：置位 2 处（`sync_dpi` 发现位图落后、`bind_display_and_timers` 失败分支），清位
+/// 1 处（`recover_dpi` 四步全成功后），读 3 处（`sync_dpi` 入口门、`recover_dpi` 前提、
+/// `update_taskbar_position` 的尺寸锁定——脏位期间只改位置、不改尺寸、不提交缓存）。
+/// 读写：Release / Acquire；写读虽同在 UI 线程，仍与 `MONITOR_FULLSCREEN` 保持同一内存序。
 pub static DPI_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// 允许自动检查更新。读写：Relaxed（非关键段开关，同进程）。
@@ -87,17 +74,13 @@ pub static NET_SPEED_UP: AtomicU32 = AtomicU32::new(0);
 pub static NET_SPEED_DOWN: AtomicU32 = AtomicU32::new(0);
 
 /// 连续零速计数；退避状态由其派生（`>= BACKOFF_ZERO_THRESHOLD` 即退避）。
-/// 读写：Relaxed（采集计数）/ Release（主线程恢复路径清零），均为同一 UI 线程
-/// 内的定时器读写（见模块头约定）。
+/// 读写：Relaxed（采集计数）/ Release（主线程恢复路径清零），均为同一 UI 线程内的定时器读写。
 pub static CONSECUTIVE_ZERO_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// 复位网络退避：清零连续零速计数，恢复快速采样。
 ///
-/// 归属说明：计数的自增属主在 `collector::network`，但 suspend 反向调用
-/// collector 会新增依赖边，这里作为计数器的家是零新边的中立归属（与
-/// `SuspendReasons` 把位协议封装在状态属主处的既有做法一致）。
-/// 清零须在 `sync_monitoring_timers` 读取派生退避谓词之前完成；
-/// 先后顺序与既有各调用方写法语义等价。
+/// 计数的自增属主在 `collector::network`，但 suspend 反向调用 collector 会新增依赖边，故把
+/// 清零入口放在计数器所在的 state。清零须在 `sync_monitoring_timers` 读取派生退避谓词之前完成。
 pub fn reset_network_backoff() {
     CONSECUTIVE_ZERO_COUNT.store(0, Ordering::Release);
 }

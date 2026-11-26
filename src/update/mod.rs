@@ -1,10 +1,7 @@
 //! 自动/手动检查更新、下载新版本安装包、SHA-256 校验、UAC 提权覆盖安装。
-//!
-//! 安装交接由临时目录里的自身副本执行（见 [`installer::spawn_install_helper`]）：
-//! 协调者与主程序共用同一 exe 映像，必须先退出让出映像，安装器才能覆写主程序；
-//! 「重验安装包→启动安装器→等收场→按需补拉起」整体在副本进程内完成
-//! （`--update-install` 分支，入口 [`install_handoff_main`]）。
-//!
+//! 安装交接由临时目录里的自身副本执行（见 [`installer::spawn_install_helper`]）：协调者
+//! 与主程序共用同一 exe 映像，必须先退出让出映像，安装器才能覆写主程序；「重验安装包→
+//! 启动安装器→等收场→按需补拉起」整体在副本进程内完成（入口 [`install_handoff_main`]）。
 
 mod cache;
 mod crypto;
@@ -73,9 +70,9 @@ const REG_VALUE_SKIPPED_VERSION: &str = "SkippedUpdateVersion";
 /// 下一次允许发起自动检查的时刻（deadline 语义，不是「上次检查时刻」）。
 ///
 /// 唯一写方是 [`update_check_worker`] 与 [`defer_initial_auto_check`]，唯一读方是
-/// [`start_auto_check`] 的冷却门。用 deadline 而非「上次检查时刻」表达，是因为后者为了
-/// 表达更短的错误冷却必须「把时间戳往回推」，而 `Instant` 在 Windows 上以 QPC 为原点
-/// （自系统启动计数），开机初期回推会 panic（见 [`next_check_deadline`]）。
+/// [`start_auto_check`] 的冷却门。用 deadline 而非「上次检查时刻」，是因为后者要表达更短的
+/// 错误冷却就得「把时间戳往回推」，而 `Instant` 在 Windows 上以 QPC（自系统启动计数）为
+/// 原点，开机初期回推会 panic（见 [`next_check_deadline`]）。
 static NEXT_CHECK_TIME: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 
 pub fn load_auto_update_enabled() -> bool {
@@ -149,7 +146,6 @@ pub fn start_manual_check() {
 }
 
 /// spawn 更新工作线程；spawn 失败时复位进行中标志。
-///
 /// 仅负责线程创建与失败复位；自动检查的两道前置门（开关、冷却）保留在
 /// `start_auto_check` 内，占坑与门序不因本函数改变。
 fn spawn_update_worker(is_manual: bool) {
@@ -189,17 +185,16 @@ fn update_check_worker(is_manual: bool) {
     if outcome.busy {
         // 另一处更新进程占用了更新互斥量，本次一个请求都没发出去。
         //
-        // 刻意不给用户任何提示（这是取舍，不是遗漏）：① 协议面要求这种占用静默收尾，
-        // 验收场景 B 的手工 `--check-update --manual` 必须立即静默退出；② 更新相关提示
-        // 不得回流常驻主进程（AGENTS.md 第 4 条，会常驻网络/UI DLL）；③ 若改由子进程弹框，
-        // 父进程的更新工作线程会一直阻塞在 `child.wait()` 直到框被点掉，且框可能在主界面
-        // 消失后成为孤儿框——正是本 RFC 要收的问题。只留日志，供「更新一直不动」时排查。
+        // 刻意不给用户任何提示（取舍，不是遗漏）：① 协议面要求这种占用静默收尾；② 更新
+        // 提示不得回流常驻主进程（会常驻网络/UI DLL）；③ 若改由子进程弹框，父进程的更新
+        // 工作线程会一直阻塞在 `child.wait()` 直到框被点掉，框还可能在主界面消失后成为
+        // 孤儿。只留日志，供「更新一直不动」时排查。
         log_event!("本次更新检查因另一处更新进程占用而跳过（BUSY）");
     }
 
     if !is_manual {
         let mut next = NEXT_CHECK_TIME.lock().unwrap();
-        // 成功与失败都在检查完成后写入：deadline 一律从此刻起算，节奏与改造前一致。
+        // 成功与失败都在检查完成后写入：deadline 一律从此刻起算。
         // BUSY 不是一次成功检查（见 should_use_error_cooldown），不得写成正常冷却。
         *next = Some(next_check_deadline(
             Instant::now(),
@@ -219,9 +214,8 @@ fn should_use_error_cooldown(is_error: bool, busy: bool) -> bool {
 }
 
 /// 把启动期自动检查推迟一个冷却周期（relaunch 场景调用）。
-///
-/// 将 NEXT_CHECK_TIME 置为「现在 + 一个正常冷却」，使启动与断网重连触发的自动检查
-/// 都命中冷却门；一个冷却周期后由定时器轮询恢复正常检查节奏。
+/// 将 NEXT_CHECK_TIME 置为「现在 + 一个正常冷却」，使启动与断网重连触发的自动检查都命中
+/// 冷却门；一个冷却周期后由定时器轮询恢复正常检查节奏。
 pub fn defer_initial_auto_check() {
     let mut next = NEXT_CHECK_TIME.lock().unwrap();
     *next = Some(Instant::now() + Duration::from_secs(AUTO_CHECK_COOLDOWN_SECS));
@@ -245,11 +239,10 @@ fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
         return CheckResult::Abandoned;
     }
 
-    // 已知限制：元数据抓取本身**不带**取消谓词——检查点只覆盖安装包下载的每个数据块，
-    // 这一次 4KiB 请求从建连到收完之间不可中断（`HttpGet::open` 同理），因此父进程若在
-    // 该窗口内退出，「静默放弃」最坏要等这次抓取走完自身超时；该阶段无弹框、无写盘、
-    // 不启动安装器，用户可见后果只是多一次无人消费的元数据请求。这里保证的是：
-    // 抓取之间不再发起无人要的重试（见下面的重试前复判）。
+    // 已知限制：元数据抓取本身**不带**取消谓词——检查点只覆盖安装包下载的每个数据块，这一次
+    // 4KiB 请求从建连到收完之间不可中断（`HttpGet::open` 同理），父进程若在该窗口内退出，
+    // 「静默放弃」最坏要等这次抓取走完自身超时；该阶段无弹框、无写盘、不启动安装器。这里
+    // 保证的是：抓取之间不再发起无人要的重试（见下面的重试前复判）。
     let mut response = fetch_url(GITHUB_HOST, VERSION_PATH, VERSION_METADATA_MAX_BYTES);
     if response.is_err() {
         // 失败时增加 1 次重试，并等待片刻防止抖动
@@ -367,21 +360,11 @@ fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
 }
 
 /// 子进程入口：完成更新检查、用户交互和外部动作，仅将最终动作回传主进程。
-///
-/// stdout 单行协议：
-/// - `DONE`：子进程已处理完毕，主进程继续运行。
-/// - `EXIT_MAIN`：用户确认安装。必须在子进程移交安装交接**之前**发出——主进程
-///   看门狗收到并处理后，主进程退出并释放 exe 映像句柄；子进程等单实例互斥量消失后
-///   把安装交接移交给临时目录里的自身副本（协调者与主程序共用同一 exe 映像，不退出
-///   就无法让安装器覆写主程序；默认动词启动，提权由 SetupLdr 自己完成），从源头
-///   消除「文件正在使用」竞态；安装器内 taskkill 仅作兜底。
-/// - 无协议行：R1 静默放弃（父进程已消失且用户未确认），退出码非零。
-///
-/// 退出码：0 = 检查流程成功完成（含 `EXIT_MAIN` 交接），1 = 检查失败或 R1 静默放弃。
-/// 手动检查失败时错误提示已由子进程显示；退出码只供主进程决定自动检查的重试冷却时间。
-///
-/// 父身份由 `parent_pid` / `parent_start` 两参数给出（见 [`UpdateContext`]）；
-/// 任一缺失即退化为「无父可查」，`--check-update --manual` 的独立可用性不受影响。
+/// stdout 单行协议：`DONE` = 主进程继续运行；`EXIT_MAIN` = 用户确认安装，必须在移交给安装交接
+/// **之前**发出——主进程看门狗处理后退出并释放 exe 映像句柄，子进程等单实例互斥量消失后才把
+/// 交接移交临时副本（协调者不退出，安装器就无法覆写主程序）；无协议行 = R1 静默放弃。退出码：
+/// 0 = 成功完成（含 EXIT_MAIN），1 = 失败或 R1 放弃；手动检查的错误提示已由子进程显示，退出码只供父侧决定重试冷却。
+/// 父身份由 `parent_pid` / `parent_start` 给出；任一缺失即退化为「无父可查」，不影响手工调用。
 pub fn subprocess_main(is_manual: bool, parent_pid: Option<u32>, parent_start: Option<u64>) -> i32 {
     // EcoQoS/低内存优先级只加给本短生命周期子进程，不拖慢常驻监控主进程。
     configure_background_process();
@@ -408,14 +391,11 @@ pub fn subprocess_main(is_manual: bool, parent_pid: Option<u32>, parent_start: O
 }
 
 /// `--update-install` 分支入口：安装交接副本进程。
-///
-/// 由 [`spawn_install_helper`] 以临时目录里的自身副本 re-exec，交接载荷（安装包
-/// 路径、期望哈希、补拉起目标）与协调者身份（`--parent-pid`/`--parent-start`）
-/// 经命令行传入。副本不输出协议行、不做 R1 存活检查——R1/R2 不适用：用户已在
-/// 确认框点「是」（R2 已成立），父身份在这里只用于等待协调者退出（见下）。
-///
-/// 退出码：0 = 交接流程走完（安装成功与否都算——失败侧已按客观事实补拉起主程序）；
-/// 1 = 载荷残缺或安装包重验失败（有补拉起目标时已先恢复主程序）。
+/// 由 [`spawn_install_helper`] 以临时目录里的自身副本 re-exec，载荷（安装包路径、期望哈希、
+/// 补拉起目标）与父身份经命令行传入。副本不输出协议行、不做 R1 存活检查——R1/R2 不适用：用户
+/// 已确认（R2 已成立），父身份只用于等待协调者退出。
+/// 退出码：0 = 交接流程走完（安装成败都算，失败侧已按客观事实补拉起主程序）；1 = 载荷残缺或
+/// 安装包重验失败（有补拉起目标时已先恢复主程序）。
 pub fn install_handoff_main(
     installer_path: Option<std::ffi::OsString>,
     installer_hash: Option<String>,
@@ -426,9 +406,9 @@ pub fn install_handoff_main(
     configure_background_process();
     refresh_debug_log_flag();
 
-    // 补拉起目标最先解出：载荷其余部分残缺时也要先把主程序还回来，不能让
-    // 「点完『是』的组件」凭空消失。协调者与副本永远来自同一 exe（副本是协调者
-    // 刚复制出去的自身），载荷残缺只可能来自命令行被外部改动，属防御性分支。
+    // 补拉起目标最先解出：载荷其余部分残缺时也要先把主程序还回来，不能让「点完『是』
+    // 的组件」凭空消失。协调者与副本永远来自同一 exe，载荷残缺只可能来自命令行被
+    // 外部改动，属防御性分支。
     let Some(app_exe) = app_exe else {
         log_event!("安装交接缺少补拉起目标参数，放弃交接");
         return 1;
@@ -445,58 +425,49 @@ pub fn install_handoff_main(
         return 1;
     };
 
-    // 身份绑定不可省略：协调者的校验发生在另一个进程里，本副本若按路径直接启动
-    // 安装器，等于重新打开 TOCTOU 窗口（AGENTS.md：校验后不得仅按路径另开文件
-    // 重新建立信任）。对锁定句柄重算哈希并与期望值比对，验过才持锁启动。
-    //
-    // 这一步刻意排在「等协调者退出」之前：协调者若仍存活，它持有的安装包只读共享锁
-    // 会把第三方写者挡在门外，这次打开因此能落在一个没有写者的窗口里。这只覆盖
-    // 「协调者还没退完」的那一小段时序，不是保证；真正的兜底是
-    // `verify_installer_with_retry` 内部的有限次重试。
-    //
-    // version 传空串：副本路径没有确认框（本函数全程不读 `VerifiedInstaller::version`），
-    // 该参数只服务缓存复用那条会弹框的路径（见 `verify_installer_with_retry` 的注释）。
+    // 身份绑定不可省略：协调者的校验发生在另一个进程里，本副本若按路径直接启动安装器，等于重新
+    // 打开 TOCTOU 窗口（AGENTS.md：校验后不得仅按路径另开文件重新建立信任）。对锁定句柄重算哈希
+    // 并与期望值比对，验过才持锁启动。
+    // 这一步刻意排在「等协调者退出」之前：协调者若仍存活，它持有的安装包只读共享锁会把第三方
+    // 写者挡在门外；这只是覆盖「协调者还没退完」的一小段时序，真正的兜底是
+    // `verify_installer_with_retry` 内部的有限次重试；version 传空串（副本路径没有确认框，该参数只服务缓存复用那条会弹框的路径）。
     let Some(verified) = verify_installer_with_retry(
         std::path::PathBuf::from(installer_path),
         "",
         &expected_hash_hex,
     ) else {
         log_event!("安装交接: 安装包重验失败（缺失/占用/哈希不符），恢复主程序");
-        // 先拉起再弹框：show_error 是模态的，组件不该等用户点掉框才回来。
-        // 本分支可达（杀软隔离/占用安装包、缓存被清理），且用户刚在确认框点过「是」，
-        // 必须给一个可见交代——只落 debug.log 等于「点了『是』却什么都没发生」。
+        // 先拉起再弹框：show_error 是模态的，组件不该等用户点掉框才回来。本分支可达
+        // （杀软隔离/占用安装包、缓存被清理），用户刚在确认框点过「是」，必须给一个
+        // 可见交代——只落 debug.log 等于「点了『是』却什么都没发生」。
         let _ = relaunch_main_app_at(&app_exe);
         show_error("更新安装包校验失败，已取消本次安装。\n组件已重新启动，请稍后重试更新。");
         return 1;
     };
     log_event!("安装交接: 安装包重验通过，等待协调者让出 exe 映像");
 
-    // 客观事实门：协调者退出即 {app} 下 exe 映像锁释放。副本等到这一事实再移交
-    // 安装器，不依赖「UAC 弹框留出秒级余量」这类时序假设（UAC 关闭或协调者已提权
-    // 时不成立）。等待有上界：协调者若异常滞留，照常移交，由安装器侧
-    // ForceKillRemnant 与原生文件占用提示兜底；绝不无限等——那会让交接卡死。
+    // 客观事实门：协调者退出即 exe 映像锁释放。副本等到这一事实再移交安装器，不依赖
+    // 「UAC 弹框留出秒级余量」这类时序假设（UAC 关闭或协调者已提权时不成立）。等待有
+    // 上界：协调者异常滞留时照常移交，由安装器侧 ForceKillRemnant 与原生占用提示兜底；
+    // 绝不无限等——那会让交接卡死。
     {
         let probe = ParentProbe::bind(parent_pid, parent_start);
         if !probe.is_bound() {
-            // `Unbound`（无身份可查）与 `Gone`（已退出）都会走到这里：两者都无需等待，
-            // 文案不宣称是其中哪一种。
+            // `Unbound`（无身份可查）与 `Gone`（已退出）都走到这里：无需等待，文案不宣称是哪一种。
             log_event!("安装交接: 协调者不在或不可查，不等待，直接移交安装器");
         } else if probe.wait_for_exit(MAIN_EXIT_WAIT_TIMEOUT_MS as u32) {
-            // 该常量编译期为 5000（见 config），远小于 u32 上限，收窄无损；
-            // WaitForSingleObject 的超时参数本就是 u32（同 INSTALLER_EXIT_WAIT_TIMEOUT_MS
-            // 取 u32 的理由）。
+            // 该常量编译期为 5000，远小于 u32 上限，收窄无损。
             log_event!("安装交接: 协调者已退出，exe 映像锁已释放");
         } else {
             log_event!("安装交接: 等待协调者退出超时，照常移交安装器（安装器侧兜底）");
         }
     }
 
-    // 跨进程更新互斥刻意在「协调者已退出」之后申请：协调者此刻才释放它，这里是确定
-    // 可得；提前到 `main()` 里申请只会拿到「已被占用」（副本还要先加载映像、读注册表，
-    // 协调者多半尚未退完），让整段安装过程都失去这层保护。与 `--check-update` 同一把，
-    // 防止交接窗口内并发的更新检查再启动第二套安装流程。占用/创建失败时交接照常继续
-    // ——本进程是用户确认后的唯一交接者，因互斥量让位等于让已退出的主程序无人接管
-    // （组件蒸发）。guard 活到本函数返回（即交接收尾，进程随即 exit），覆盖的正是安装窗口。
+    // 跨进程更新互斥刻意在「协调者已退出」之后申请：协调者此刻才释放它，这里是确定可得；
+    // 提前到 `main()` 里申请只会拿到「已被占用」，让整段安装失去这层保护。与 `--check-update`
+    // 同一把，防止交接窗口内并发的检查再启动第二套安装流程。占用/创建失败时照常继续——本进程
+    // 是用户确认后的唯一交接者，因互斥量让位等于让已退出的主程序无人接管。guard 活到本函数
+    // 返回，覆盖的正是安装窗口。
     let _update_mutex = acquire_update_mutex();
     if _update_mutex.is_none() {
         log_event!("安装交接: 更新互斥量被占用或创建失败，继续交接");
@@ -519,10 +490,9 @@ enum SubprocessEnd {
 
 /// 手动检查「无更新」时的提示文案；`None` 表示不提示（自动检查不弹框）。
 ///
-/// `DEV_BUILD` 为真的构建不参与升级安装，其版本号带 `-<tag><ts>` 后缀、永远解析不出
-/// 版本三元组，因此 `NoUpdate` 是它的必然结果——此时说「已是最新版本」是可证伪的假话。
-/// 判定读的是本地 [`VERSION`]（即 `CARGO_PKG_VERSION`），与远端 metadata 无关；`NoUpdate`
-/// 的其它成因（远端更旧、远端解析失败）不受影响。
+/// `DEV_BUILD` 的版本号带 `-<tag><ts>` 后缀、永远解析不出版本三元组，`NoUpdate` 是它的
+/// 必然结果——此时说「已是最新版本」是可证伪的假话。判定读本地 [`VERSION`]，与远端
+/// metadata 无关；`NoUpdate` 的其它成因不受影响。
 fn no_update_message(is_manual: bool, dev_build: bool, version: &str) -> Option<String> {
     if !is_manual {
         return None;
@@ -536,9 +506,9 @@ fn no_update_message(is_manual: bool, dev_build: bool, version: &str) -> Option<
 
 /// 用户交互与外部动作；返回本次检查的收尾方式。
 ///
-/// 每个模态框（`show_info` / `show_yes_no`）返回之后都要再判一次 R1：模态框可能
-/// 一直开到父进程退出，决定必须在框关闭之后做（见 [`UpdateContext::abandoned`]）。
-/// 用户点「是」的那一刻起进入 R2，此后父进程是否还在都不再撤销交接。
+/// 每个模态框（`show_info` / `show_yes_no`）返回后都要再判一次 R1：模态框可能一直开到父
+/// 进程退出，决定必须在框关闭之后做。用户点「是」的那一刻起进入 R2，此后父进程是否还在
+/// 都不再撤销交接。
 fn complete_update_interaction(
     result: CheckResult,
     is_manual: bool,
@@ -595,17 +565,16 @@ fn complete_update_interaction(
             // R2 分界：用户已在模态框里点「是」，此后父进程是否还在都不再撤销交接。
             ctx.mark_user_confirmed();
 
-            // 关键顺序：先发 EXIT_MAIN 让主进程退出让出 exe 映像，等单实例
-            // 互斥量消失后再启动安装器；安装器的 taskkill 仅负责清理残存进程。
+            // 关键顺序：先发 EXIT_MAIN 让主进程退出让出 exe 映像，等单实例互斥量消失后再启动
+            // 安装器；安装器的 taskkill 仅负责清理残存进程。
             if let Err(e) = emit_protocol_line("EXIT_MAIN") {
                 if ctx.parent_alive() {
-                    // 父进程仍在却收不到交接：它不会退出、也不会释放 exe 映像，
-                    // 此时启动安装器必然撞上文件占用——按硬错误收尾，不启安装器。
+                    // 父进程仍在却收不到交接：它不会退出、也不会释放 exe 映像，此时启动安装器必然
+                    // 撞上文件占用——按硬错误收尾，不启安装器。
                     //
-                    // 这里刻意不复判 R1：用户已在上面点过「是」，`user_confirmed` 为真，
-                    // `ctx.abandoned()` 在此恒为假（R2 的定义就是不因父进程消失而撤销
-                    // 用户刚表达的意图），补一条只等于写死代码。该框是本此交接失败的唯一
-                    // 可见提示，不能删；它是 R2 路径的错误提示，不受 R1「不弹框」约束。
+                    // 刻意不复判 R1：用户已点过「是」，`ctx.abandoned()` 在此恒为假；补一条
+                    // 只等于写死代码。该框是本次交接失败的唯一可见提示，不能删，且不受
+                    // R1「不弹框」约束（它是 R2 路径的错误提示）。
                     log_event!("EXIT_MAIN 写出失败 ({e})，主进程仍在，取消本次安装");
                     show_error(&format!("无法通知主程序退出，已取消安装: {e}"));
                     return SubprocessEnd::Done;
@@ -617,19 +586,16 @@ fn complete_update_interaction(
             }
             wait_main_instance_gone();
 
-            // 安装交接移交：协调者与主程序是**同一个 exe** 的两个进程，若留在原地等
-            // 安装器收场，复制阶段必然撞上本进程的映像占用（运行中的进程映像不可覆写，
-            // v1.7.1→v1.7.2 升级「装完还是旧版」的根因）。把「重验安装包→启动安装器→
-            // 等收场→按需补拉起」整体移交给临时目录里的自身副本，本进程随即退出让出
-            // 映像；「谁负责拉起」的裁决随移交一起搬进副本（见
-            // `installer::run_install_handoff`）。
+            // 安装交接移交：协调者与主程序是**同一个 exe** 的两个进程，留在原地等安装器收场，
+            // 复制阶段必然撞上本进程的映像占用（运行中的映像不可覆写）。把「重验→启动→
+            // 等收场→补拉起」整体交给临时副本，本进程随即退出让出映像；「谁负责拉起」的
+            // 裁决随移交一起搬进副本（见 `installer::run_install_handoff`）。
             match spawn_install_helper(&verified) {
                 Ok(()) => log_event!("安装交接已移交给临时副本进程，协调者退出让出 exe 映像"),
                 Err(e) => {
-                    // 副本没起来就没有任何人继续交接：主程序已按约定退出，必须在这里
-                    // 把它还回来。先拉起再弹框——show_error 是模态的，顺序反了会让
-                    // 组件在用户点掉框之前一直缺席。弹框与安装器启动失败同风格，
-                    // 这是本次交接失败的唯一可见提示，不能删。
+                    // 副本没起来就没有任何人继续交接：主程序已按约定退出，必须在这里把它还回来。
+                    // 先拉起再弹框——show_error 是模态的，顺序反了会让组件在用户点掉框之前
+                    // 一直缺席。该框是本次交接失败的唯一可见提示，不能删。
                     log_event!("安装交接副本启动失败 ({e})，重新拉起主程序");
                     relaunch_main_app();
                     show_error(&format!("启动更新交接失败: {e}"));
@@ -658,9 +624,9 @@ fn complete_update_interaction(
 
 /// 执行更新交接的退出语义：复位进行中标志并进入退出序列。
 ///
-/// 仅由看门狗过程处理 `WM_USER_UPDATE_ACTION` 时调用；看门狗与主窗口同属 UI 消息
-/// 循环线程，因此线程前提（`PostQuitMessage` 面向当前线程）成立。本路径不触碰
-/// `EXIT_REQUESTED`，[`crate::begin_exit`] 的幂等门会正常放行。
+/// 仅由看门狗过程处理 `WM_USER_UPDATE_ACTION` 时调用；看门狗与主窗口同属 UI 消息循环
+/// 线程，线程前提成立。本路径不触碰 `EXIT_REQUESTED`，[`crate::begin_exit`] 的幂等门
+/// 会正常放行。
 pub fn handle_update_action() {
     UPDATE_IN_PROGRESS.store(false, Ordering::Release);
 

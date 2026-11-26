@@ -25,13 +25,12 @@ const KIB: u64 = 1024;
 const MIB: u64 = KIB * 1024;
 const GIB: u64 = MIB * 1024;
 
-/// 网速列宽度按**最宽可能文本**预留，不再用固定像素列宽：网速列宽 = 箭头列 + 这几个
-/// 档位边界输入现场格式化后的最大字宽，既不会被右对齐裁掉高位，也压不到箭头列。
+/// 网速列宽度按**最宽可能文本**预留：网速列宽 = 箭头列 + 各档位边界输入现场格式化后
+/// 的最大字宽，既不会被右对齐裁掉高位，也压不到箭头列。
 ///
 /// `format_speed_wide` 每个档位只有一个最宽形态（值的上界是档位上限，无小数位），
-/// 所以取各档上界的格式化结果即文本上界。探针只给**输入**，文本形态由格式化器
-/// 唯一产出——改档位、单位或量级都不需要同步这里。`speed_column_fits_every_tier`
-/// 用真实格式化结果复验布局合身。
+/// 所以取各档上界的格式化结果即文本上界。探针只给**输入**，文本形态由格式化器唯一
+/// 产出；`speed_column_fits_every_tier` 用真实格式化结果复验布局合身。
 const SPEED_WIDTH_SAMPLES: [u32; 4] = [1023, (MIB - 1) as u32, (GIB - 1) as u32, u32::MAX];
 
 thread_local! {
@@ -80,15 +79,11 @@ pub fn bitmap_dpi_matches(hwnd: HWND) -> Option<bool> {
 }
 
 /// 渲染资源是否已落后于窗口的有效 DPI。
-///
-/// 这是嵌入后 DPI 变化的**唯一发现路径**：主窗口 `SetParent` 进任务栏后是 explorer
-/// 的跨进程子窗口，OS 只把 `WM_DPICHANGED` 投递给顶层窗口，主窗口过程永远收不到；
-/// 因此显示设置（分辨率/缩放）变更后，只能由周期 tick 拿位图构建时的 DPI 与
+/// 这是嵌入后 DPI 变化的**唯一发现路径**：主窗口 `SetParent` 进任务栏后是 explorer 的跨进程
+/// 子窗口，OS 只把 `WM_DPICHANGED` 投递给顶层窗口；只能由周期 tick 拿位图构建时的 DPI 与
 /// [`crate::window::effective_dpi`] 比对来发现。
-///
-/// 渲染器未初始化（启动早期、退出期）或正被重入借用时返回 false：没有可信的位图
-/// 可重建，空操作交给启动路径的 `update_dpi`；重入时返回 false 而不是 panic，
-/// 与 [`with_renderer`] 的 `try_borrow_mut` 同一纪律（release 为 `panic = "abort"`）。
+/// 渲染器未初始化或正被重入借用时返回 false：没有可信位图可重建，空操作交给启动路径的
+/// `update_dpi`；重入返回 false 而非 panic（release 为 abort）。
 pub fn dpi_is_stale(hwnd: HWND) -> bool {
     matches!(bitmap_dpi_matches(hwnd), Some(false))
 }
@@ -116,8 +111,8 @@ pub struct Renderer {
     height: i32,
     /// 当前位图/字体/布局构建时采用的有效 DPI（`window::effective_dpi`）。
     ///
-    /// 它是「渲染资源是否已经跟上显示设置」的唯一真值源：周期探针拿它与当前有效
-    /// DPI 比对（见 [`dpi_is_stale`]），不一致即说明嵌入后的窗口漏掉了 DPI 变化。
+    /// 「渲染资源是否已跟上显示设置」的唯一真值源：周期探针拿它与当前有效 DPI 比对
+    /// （见 [`dpi_is_stale`]），不一致即说明嵌入后的窗口漏掉了 DPI 变化。
     dpi: u32,
     layout: Layout,
     buf: Vec<u16>,
@@ -148,10 +143,9 @@ impl DisplayValues {
 
 // ===== 模块私有 RAII 资源守卫 =====
 //
-// 构造 `Renderer` 时所有 GDI 对象按依赖顺序创建，任何一步失败由局部守卫的
-// Drop 自动清理已申请的资源。成功路径通过 `into_raw` 把所有权移交给
-// `Renderer`，由 `Renderer::drop` 负责“还原默认对象 → 销毁独占对象 → 释放 DC”
-// 的标准释放序。
+// 按依赖顺序创建 GDI 对象，任一步失败由局部守卫的 Drop 清理已申请资源。成功路径
+// 通过 `into_raw` 把所有权移交给 `Renderer`，由 `Renderer::drop` 负责“还原默认
+// 对象 → 销毁独占对象 → 释放 DC”的标准释放序。
 
 /// 可由 `OwnedGdi` 统一托管的 GDI 独占句柄。
 ///
@@ -236,12 +230,9 @@ impl GdiHandle for HBRUSH {
 }
 
 /// 把 GDI 对象选入 DC，返回被替换出的旧对象；失败返回 `Err(())`。
-///
-/// `SelectObject` 失败时返回 NULL 或 HGDI_ERROR（两者均满足 `is_invalid`），
-/// 此时 DC 中的选中对象不变。调用方必须把已完成的交换回滚到本调用之前的
-/// 状态（见 `swap_dpi_objects`）：失败本身只说得出「选入没成功」这一件事实，
-/// 该换上什么上下文文案由调用方补足，故不带负载。
-///
+/// `SelectObject` 失败返回 NULL 或 HGDI_ERROR（两者均满足 `is_invalid`），此时 DC 中的
+/// 选中对象不变。调用方必须把已完成的交换回滚到本调用之前的状态（见
+/// `swap_dpi_objects`）；失败只说得出「选入没成功」，上下文文案由调用方补足。
 /// # Safety
 /// `hdc` 与 `obj` 均须为有效句柄，且 `obj` 未被任何 DC 选中（新建独占对象）。
 unsafe fn select_or_fail(hdc: HDC, obj: HGDIOBJ) -> Result<HGDIOBJ, ()> {
@@ -253,16 +244,11 @@ unsafe fn select_or_fail(hdc: HDC, obj: HGDIOBJ) -> Result<HGDIOBJ, ()> {
 }
 
 /// 把新位图与新字体依次换入内存 DC，返回换出的两个旧对象；两者都换成才算成功。
-///
-/// `Renderer::new` 的首次选入与 `Renderer::update_dpi` 的换新共用本函数，是「四处
-/// 交换」唯一的判别与回滚实现：任一步失败都回滚已完成的交换——把刚换出的旧位图
-/// 选回 DC（顺带把新位图挤回未选中状态）——使 DC 状态回到调用前，`self.hbitmap` /
-/// `self.hfont`（启动期则是 stock 默认对象）无需改动即可继续成立，新对象也能被
-/// 调用方的 `OwnedGdi` 守卫删掉。回滚方向不可调换：必须先让旧对象回到 DC，新对象
-/// 才脱离 DC、`DeleteObject` 才可能生效。
-///
-/// # Safety
-/// `hdc` 须为有效内存 DC；两个新对象须为有效独占对象（未被任何 DC 选中）。
+/// `Renderer::new` 的首次选入与 `update_dpi` 的换新共用本函数，是「四处交换」唯一的
+/// 判别与回滚实现：任一步失败都把刚换出的旧位图选回 DC（顺带把新位图挤回未选中状态），
+/// 使 DC 与记录状态回到调用前，新对象也能被调用方的 `OwnedGdi` 删掉。回滚方向不可调换：
+/// 必须先让旧对象回到 DC，新对象才脱离 DC、`DeleteObject` 才生效。
+/// # Safety: `hdc` 须为有效内存 DC；两个新对象须为有效独占对象（未被任何 DC 选中）。
 unsafe fn swap_dpi_objects(
     hdc: HDC,
     new_bitmap: HGDIOBJ,
@@ -279,10 +265,8 @@ unsafe fn swap_dpi_objects(
             // 回滚：把刚换出的旧位图选回 DC（尚未删除、仍有效），新位图随调用方的
             // OwnedGdi 守卫删除；DC 回到调用前的状态。
             // SAFETY: old_bitmap 是刚换出、尚未删除的有效对象。
-            // 注意：回滚与被回滚的交换共用同一 hdc，回滚失败等价于本进程不再持有
-            // 可信 DC 状态（此时 DC 里选中的是 new_bitmap，而字段仍指向 old_bitmap
-            // ——这正是本函数要消灭的分叉），故只留痕不掩盖。
-            // 判别标准与 select_or_fail 相同：is_invalid 覆盖 NULL 与 HGDI_ERROR。
+            // 回滚失败等价于本进程不再持有可信 DC 状态（DC 里选中 new_bitmap，而字段仍
+            // 指向 old_bitmap——正是本函数要消灭的分叉），故只留痕不掩盖。
             unsafe {
                 if SelectObject(hdc, old_bitmap).is_invalid() {
                     diag!("对象交换失败: 回滚位图交换失败，DC 状态不可信");
@@ -405,8 +389,8 @@ impl Renderer {
 
     /// 数值段（`0%`~`100%`）：右对齐绘制，`%` 永远停在同一列。
     ///
-    /// 上界钳到 100：数值列宽按 `100%` 的实测字宽预留，钳制让「字段一定装得下」
-    /// 由格式化本身保证，而不是依赖采集侧永不越界——越界会被右对齐裁掉高位数字。
+    /// 上界钳到 100：数值列宽按 `100%` 的实测字宽预留，钳制让「字段一定装得下」由
+    /// 格式化本身保证，而不是依赖采集侧永不越界——越界会被右对齐裁掉高位数字。
     fn format_percent_wide<'a>(
         buf: &'a mut Vec<u16>,
         scratch: &mut String,
@@ -421,10 +405,10 @@ impl Renderer {
 
     /// 网速文本：整数 + 单位，不带小数位。
     ///
-    /// 档位判定与取整全程整数（`+ divisor/2` 是「四舍五入」的定点写法）：渲染路径
-    /// 要能在测试里逐字节断言，不引入浮点。每档的值再钳到 1023，避免舍入把界内值
-    /// 顶到下一档的量级——`1023.9 KB/s` 显示 `1024 KB/s` 会紧接着跳到 `1 MB/s`，
-    /// 读起来像倒退；钳制后换档单调（`1023 KB/s` → `1 MB/s`）。
+    /// 档位判定与取整全程整数（`+ divisor/2` 是「四舍五入」的定点写法）：渲染路径要能
+    /// 在测试里逐字节断言，不引入浮点。每档的值再钳到 1023，避免舍入把界内值顶到下一档
+    /// 的量级（`1023.9 KB/s` 显示 `1024 KB/s` 会紧接着跳到 `1 MB/s`，读起来像倒退）；
+    /// 钳制后换档单调（`1023 KB/s` → `1 MB/s`）。
     fn format_speed_wide<'a>(
         buf: &'a mut Vec<u16>,
         scratch: &mut String,
@@ -569,15 +553,15 @@ impl Renderer {
         }
     }
 
-    /// 按窗口当前有效 DPI 重建位图/字体并缓存新布局。返回 false 表示位图/字体创建
-    /// 失败，或新对象选入内存 DC 失败（此时已回滚到调用前的 DC 状态），两种情况都
-    /// 维持旧尺寸不变（调用方须把窗口回滚到 [`bitmap_size`]，否则「窗口新尺寸 +
-    /// 位图旧尺寸」会让 BitBlt 只覆盖旧位图区域、露出色键底色）。
+    /// 按窗口当前有效 DPI 重建位图/字体并缓存新布局。返回 false 表示资源创建失败或
+    /// 新对象选入内存 DC 失败（此时已回滚到调用前的 DC 状态），两种情况都维持旧尺寸
+    /// 不变（调用方须把窗口回滚到 [`bitmap_size`]，否则「窗口新尺寸 + 位图旧尺寸」会让
+    /// BitBlt 只覆盖旧位图区域、露出色键底色）。
     pub fn update_dpi(&mut self, hwnd: HWND) -> bool {
-        // DPI 真值源收口在 `window::effective_dpi`：嵌入后主窗口是任务栏的跨进程
-        // 子窗口，收不到 `WM_DPICHANGED`，它自己的 `GetDpiForWindow` 也不保证随显示
-        // 设置刷新；任务栏窗口的 DPI 才是权威来源。窗口几何（`calc_widget_rect`）
-        // 与本函数的位图/字体必须共用同一来源，否则会出现差一像素或整档错位。
+        // DPI 真值源收口在 `window::effective_dpi`：嵌入后主窗口是任务栏的跨进程子窗口，
+        // 收不到 `WM_DPICHANGED`，它自己的 `GetDpiForWindow` 也不保证随显示设置刷新；
+        // 任务栏窗口的 DPI 才是权威来源。窗口几何（`calc_widget_rect`）与本函数的位图/
+        // 字体必须共用同一来源，否则会出现差一像素或整档错位。
         let dpi = crate::window::effective_dpi(hwnd);
         let width = dpi_scaled(DISPLAY_WIDTH, dpi);
         let height = dpi_scaled(DISPLAY_HEIGHT, dpi);
@@ -603,8 +587,8 @@ impl Renderer {
             return false;
         };
 
-        // 4. 新资源均已就绪：两次交换都成功才删除旧对象并提交新状态；任一步失败则
-        //    回滚已完成的交换，保证 DC 状态与 self 记录始终一致（见 swap_dpi_objects）。
+        // 4. 新资源均已就绪：两次交换都成功才删除旧对象并提交新状态；任一步失败则回滚已完成
+        //    的交换，保证 DC 状态与 self 记录始终一致（见 swap_dpi_objects）。
         // SAFETY: self.hdc_mem 有效；new_bitmap/new_font 为刚创建的独占对象；
         // swap_dpi_objects 验证了两次交换都成功，故 old_bitmap/old_font 是已脱离 DC 的
         // self.hbitmap/self.hfont，可安全 DeleteObject。
@@ -661,26 +645,12 @@ impl Drop for Renderer {
     }
 }
 
-/// 双列布局（物理像素），三处边界的锚点各不相同，改之前先读这里：
-///
-/// - **标签**（`CPU:` / `MEM:`）以 `label_right` 为**右缘**、各自从实测起点
-///   （`cpu_label_left` / `mem_label_left`）**左对齐**起画：两个冒号因此同列，
-///   而 `CPU` 比 `MEM` 窄的那几像素自然表现为首字母不齐（冒号对齐的必然代价）；
-/// - **数值**（`0%`~`100%`）在 [`value_left`, `value_right`] 字段内**右对齐**，
-///   字段宽度按最宽数值 `100%` 预留：数字位数变化只往左长，`%` 永远停在同一列；
-///   个位数时数字与冒号之间会有字段内的留白，这是右对齐的必然代价；
-/// - **网速列**左锚在 `arrow_left`、右锚在 `speed_right`，列宽 = 箭头列 + 最宽速率
-///   文本（[`SPEED_WIDTH_SAMPLES`] 经 `format_speed_wide` 现算），故速率矩形恰好装得下
-///   `1023 MB/s`，压不到箭头。
-///
-/// 标签块左锚、网速列右锚，两列之间剩下的空间全部留在中间：它随 DPI 变化是因为
-/// 「位图宽度取整」与「字号取整」不同步（字号先跳一档、宽度只涨几个百分点）。96-DPI
-/// 基准下中间距 18px；下限由 `layout_has_no_overlap_across_dpi` 在整个 DPI 范围上钉死。
-///
-/// `width` 必须取已舍入的实际宽度（`dpi_scaled(DISPLAY_WIDTH, dpi)` 的输出），
-/// 禁止经整数 DPI 中转二次舍入（96–384 实测 77 处差一像素）；改任一侧舍入策略
-/// 都要重新全范围对账。纯值类型：随 DPI 更新整体重算并缓存（`Renderer::layout`），
-/// 渲染热路径零分配纪律不变。
+/// 双列布局（物理像素）。三处锚点：标签以 `label_right` 为右缘、从实测起点左对齐（冒号
+/// 同列，`CPU` 比 `MEM` 窄的几像素表现为首字母不齐）；数值在 [`value_left`,
+/// `value_right`] 内右对齐、宽度按 `100%` 预留（`%` 恒在同一列）；网速列左锚
+/// `arrow_left`、右锚 `speed_right`（列宽 = 箭头列 + 最宽速率文本）。
+/// `width` 必须取已舍入的实际宽度，禁止经整数 DPI 中转二次舍入；纯值类型，随 DPI 整体
+/// 重算并缓存，渲染热路径零分配纪律不变。
 #[derive(Clone, Copy)]
 struct Layout {
     cpu_label_left: i32,
@@ -697,11 +667,9 @@ struct Layout {
 impl Layout {
     /// 在已选入目标字体的 `hdc` 上实测字宽并算出整套边界。
     ///
-    /// 矩形右边界额外放 1px：`DT_RIGHT` 要求矩形宽度不小于字形 advance，一旦量宽
-    /// 与绘制取整差一像素，字形左缘就会被矩形裁掉（`MEM:` 的 `M` 会缺左竖）。
-    /// 标签按**左对齐 + 实测起点**绘制，越界只可能发生在右侧，1px 余量足够；
-    /// 这样两个标签共用同一右边界（冒号同列）又不会互相牵连。数值与网速字段
-    /// 宽度按各自最宽文本预留，同样靠这 1px 余量兜住取整差。
+    /// 矩形右边界额外放 1px：`DT_RIGHT` 要求矩形宽度不小于字形 advance，一旦量宽与绘制
+    /// 取整差一像素，字形左缘就会被矩形裁掉（`MEM:` 的 `M` 会缺左竖）。标签按左对齐 +
+    /// 实测起点绘制，越界只可能发生在右侧，1px 余量足够。
     fn measure(hdc: HDC, width: i32, height: i32) -> Self {
         let scale = width as f64 / DISPLAY_WIDTH as f64;
 
