@@ -9,7 +9,6 @@
 | `{{RFC_PATH}}` | 该篇笔记仓库相对路径，如 `docs/rfc/2026-09-24-64bb2b/10-disclose-download-mirror.md` |
 | `{{BRANCH}}` | `rfc/<笔记文件名去掉扩展名>` |
 | `{{BASE_SHA}}` | 预检记录、且写手切分支时的 `main` HEAD。写手从不 commit，所以分支的 HEAD 恒等于它 |
-| `{{SESSION_DIR}}` | 笔记所在会话目录名，如 `2026-09-24-64bb2b` |
 | `{{ROUNDS_LEFT}}` | 剩余裁定次数（首次为 3） |
 
 `{{HEAD_SHA}}` / `{{TREE_SHA}}` 已废弃：不再有树哈希绑定，审阅直接读暂存区。
@@ -117,8 +116,8 @@
 
 ## 落地阶段（**只有裁定 LGTM 才执行**；任一步失败就停下报告，不要自行修复）
 
-1. **收口文档**：{{RFC_PATH}} 的 `Status: proposed` 改成 `Status: implemented`（**只改这一行**，不写日期、不写 sha）；把文件移动到 `docs/archive/rfc/{{SESSION_DIR}}/`。
-2. `git add` **只这一个笔记的旧路径和新路径**。注意写手已经把它以 `proposed` 状态 add 进 index 了：不重新 add，commit 里会是一份 `proposed`，而且旧路径与新路径会同时留在 index 里，收口就静默失效了。**不要用 `git add -A`。**
+1. **收口文档**：{{RFC_PATH}} 的 `Status: proposed` 改成 `Status: implemented`（**只改这一行**，不写日期、不写 sha）作为收口确认；随后**直接删除**该文件——git 历史是唯一存档，不保留任何归档目录。
+2. `git add` **只记录这一个笔记路径的删除**（`git rm` 亦可）。注意写手已经把它以 `proposed` 状态 add 进 index 了：不重新 add，commit 里就会留一份过期的 `proposed` 笔记。**不要用 `git add -A`。**
 3. **commit**（分支上只有这一个 commit）。提交信息按 `AGENTS.md` 五问（改了什么 / 为什么改 / 对本应用的影响 / 对用户的影响 / 破坏性变更），中文 + conventional 前缀，先 `git log -6` 对齐风格，**禁止出现「详见 docs/rfc/...」「见 RFC 笔记」这类把答案推给别处的引用**；"对本应用的影响"里要注明哪些是实测的、哪些只是读代码推断。
 4. `git checkout main`，然后 `git rebase {{BRANCH}}` —— 它应当是纯 fast-forward（分支是从未变动的 main 切出、且只有 1 个 commit）。**确认它是 ff**：输出里 main 直接落到分支那条提交、没有 `Applying …` 之类的重放行。出现 conflict、检出 detached HEAD、或没有 ff → **停**，不要自行解决。
 5. **保留** {{BRANCH}} 分支，不要删除。

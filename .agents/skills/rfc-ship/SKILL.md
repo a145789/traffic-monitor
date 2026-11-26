@@ -1,6 +1,6 @@
 ---
 name: rfc-ship
-description: 在 traffic-monitor 仓库里实施 docs/rfc/ 下的 RFC 笔记——建分支、改代码、跑门禁、提交、推送、用 gh 开 PR，支持把多篇待办 RFC 整合进同一个 PR；并在用户确认功能可用后把笔记移入 docs/archive/rfc/ 并标记 Status implemented。仅当用户要求实施 RFC、开 PR、整合多个 RFC、合并、发布或标记 RFC 完成时使用。只做审计找候选并写笔记时改用 rfc-audit。
+description: 在 traffic-monitor 仓库里实施 docs/rfc/ 下的 RFC 笔记——建分支、改代码、跑门禁、提交、推送、用 gh 开 PR，支持把多篇待办 RFC 整合进同一个 PR；并在用户确认功能可用后收口：标记 Status implemented 并删除笔记（git 历史保留）。仅当用户要求实施 RFC、开 PR、整合多个 RFC、合并、发布或标记 RFC 完成时使用。只做审计找候选并写笔记时改用 rfc-audit。
 ---
 
 # RFC 实施：改代码 → 一个 PR → 用户确认后收口
@@ -68,7 +68,7 @@ grep -rn "^Status: *proposed" docs/rfc/
 
 ## 用户确认后才标记完成
 
-**硬性前置：用户明确说功能 OK。** CI 绿不算。确认后对本 PR 覆盖的每篇笔记：状态行改 `Status: implemented`（**只改这一行**）；移到 `docs/archive/rfc/<同一会话>/`；不写日期或提交 SHA；**与该 PR 一起**落地（amend 或加一笔 `docs:` 提交），不留「代码已合并、规范还在待办目录」的中间态。
+**硬性前置：用户明确说功能 OK。** CI 绿不算。确认后对本 PR 覆盖的每篇笔记：状态行改 `Status: implemented`（**只改这一行**）作为收口确认，随后**直接删除**该笔记（git 历史是唯一存档，仓库不保留归档目录）；不写日期或提交 SHA；**与该 PR 一起**落地（amend 或加一笔 `docs:` 提交），不留「代码已合并、规范还在待办目录」的中间态。
 
 ## 合并
 

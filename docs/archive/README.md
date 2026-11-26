@@ -4,7 +4,6 @@
 
 | 子路径 | 内容 |
 | :----- | :--- |
-| `rfc/` | 功能演进 RFC（网卡过滤、省电、自动更新、windows-rs 等） |
 | `bugs/` | 历史审计与 bug 记录 |
 | `reference/` | 调研笔记（分层窗口、电池 API 等） |
 | `IMPLEMENTATION.md` | 早期实现说明 |

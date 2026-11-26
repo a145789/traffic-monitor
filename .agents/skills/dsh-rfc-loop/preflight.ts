@@ -23,7 +23,7 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
 const STOP_EXIT = 2;
@@ -169,9 +169,7 @@ if (worktreeCount > 1) warns.push(`more than one worktree registered (${worktree
 
 // ---------- 7. 待办笔记 ----------
 const rfcRoot = join(repoRoot, "docs", "rfc");
-const archiveRoot = join(repoRoot, "docs", "archive", "rfc");
 const todos: string[] = [];
-const sessionDirs: string[] = [];
 
 if (!existsSync(rfcRoot)) {
   stops.push("docs/rfc not found");
@@ -190,9 +188,6 @@ if (!existsSync(rfcRoot)) {
 
       todos.push(rel);
 
-      const session = basename(dirname(file));
-      if (!sessionDirs.includes(session)) sessionDirs.push(session);
-
       for (const heading of ["提案", "明确不在本次范围", "验收标准"]) {
         if (!text.includes(heading)) warns.push(`note lacks section '${heading}': ${rel}`);
       }
@@ -202,12 +197,6 @@ if (!existsSync(rfcRoot)) {
   }
   if (todos.length === 0 && !stops.some((s) => s.startsWith("failed to scan"))) {
     stops.push('no RFC note with "Status: proposed" found (nothing to do)');
-  }
-}
-
-for (const session of sessionDirs) {
-  if (!existsSync(join(archiveRoot, session))) {
-    warns.push(`archive dir does not exist yet (reviewer lands there): docs/archive/rfc/${session}`);
   }
 }
 
@@ -240,7 +229,6 @@ console.log(`BRANCH=${branch}`);
 console.log(`BASE_SHA=${baseSha}`);
 console.log(`TODO_COUNT=${todos.length}`);
 todos.forEach((todo, index) => console.log(`TODO[${index + 1}]=${todo}`));
-for (const session of sessionDirs) console.log(`SESSION_DIR=${session}`);
 console.log(`LEDGER=${ledgerRel}`);
 
 if (todos.length > 0) {

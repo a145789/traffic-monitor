@@ -54,7 +54,7 @@ bun .agents/skills/dsh-rfc-loop/preflight.ts
 - 实现是 Bun/TS（与仓库 `scripts/` 一致）；`preflight.ps1` 只是转发壳，逻辑不在那儿。
 - 脚本内部用**文件重定向**而不是管道抓 `git` 输出：DSH 受限沙箱禁止子进程用管道捕获输出（Bun/Node 的默认 `stdio: "pipe"` 会 EPERM）。别把它改回 `stdout: "pipe"`。
 - 输出 `PREFLIGHT: OK`（退出码 0）才继续；`PREFLIGHT: STOP`（退出码 2）就**原样把输出交给用户并停下**，不要自行修复、不要 stash、不要动分支。
-- 把脚本给的 `BASE_SHA`、`TODO[]`、`SESSION_DIRS` 抄进账本。
+- 把脚本给的 `BASE_SHA`、`TODO[]` 抄进账本。
 - 预检的前提由用户保证：**流程期间 main 不会有任何其它变更**。脚本的这条假设不成立时（main 被别的东西动过），审阅落地那步的 fast-forward 判定会兜住。
 - 预检要求工作区干净，所以 `.agents/skills/dsh-rfc-loop/` 与 `.gitignore` 里的 `.dsh-rfc-loop-temp/` 规则**必须先提交到 main**（setup 提交）。没提交时预检必然 STOP——那是正确行为，不是脚本坏了。
 
@@ -111,7 +111,7 @@ bun .agents/skills/dsh-rfc-loop/preflight.ts
 
 审阅按顺序执行，**任一步失败即停并上报，不许自行修复**：
 
-1. **收口文档**：笔记的 `Status: proposed` 改成 `Status: implemented`（**只改这一行**，不写日期、不写 sha）；移动到 `docs/archive/rfc/<同一会话目录>/`。然后 `git add` **只这一个笔记的旧路径和新路径**——写手已把笔记以 `proposed` 状态 add 进 index 了，不重新 add 就会提交一份 `proposed`，而且旧路径与新路径会同时留在 index 里，收口静默失效。**不要用 `git add -A`。**
+1. **收口文档**：笔记的 `Status: proposed` 改成 `Status: implemented`（**只改这一行**，不写日期、不写 sha）作为收口确认；随后**直接删除**该笔记——git 历史是唯一存档，仓库不保留任何 RFC 归档目录。然后 `git add` **只记录这一个笔记路径的删除**（`git rm` 亦可）：写手已把笔记以 `proposed` 状态 add 进 index 了，不重新 add 就会提交一份过期的 `proposed`。**不要用 `git add -A`。**
 2. **commit**：此时分支上只有这一个 commit。提交信息按 `AGENTS.md` 五问（改了什么 / 为什么改 / 对本应用的影响 / 对用户的影响 / 破坏性变更），中文 + conventional 前缀，先 `git log -6` 对齐风格，**禁止出现「详见 docs/rfc/...」「见 RFC 笔记」这类把答案推给别处的引用**。
 3. **落地**：`git checkout main` → `git rebase rfc/<…>`，走 fast-forward 落到 main。审阅**必须确认 rebase 是 fast-forward**（输出里 main 直接落到分支那条提交、没有 `Applying …` 之类的重放行）并把输出原样贴进报告；出现 conflict、检出 detached HEAD、或没有 fast-forward → **停**，不许自行解决。分支是从未变动的 main 上切出、且只有 1 个 commit，所以 rebase 退化成纯指针移动，tree 按 git 语义不可能变。
 4. **保留** `rfc/<…>` 分支，不删除（用户已确认，用于留证据与回滚）。
@@ -120,7 +120,7 @@ bun .agents/skills/dsh-rfc-loop/preflight.ts
 ## 第 6 步：下一篇
 
 - 只有审阅回报「已落地 + fast-forward 已确认 + `git status` 干净」后，才允许派下一篇写手；新的 `{{BASE_SHA}}` = 新的 `main` HEAD（写手分支必须从它切出，这是"不可能有冲突"的唯一前提）。
-- 全部待办落地后，Lead 只做一件事：按账本核对每篇笔记是否都已出现在 `docs/archive/rfc/<会话目录>/` 且为 `Status: implemented`，没完成的列为未完成。**不跑门禁、不做验收、不 push、不发版、不写 changelog。**
+- 全部待办落地后，Lead 只做一件事：按账本核对每篇笔记是否都已**从 `docs/rfc/` 删除**（`git log` 里能看到对应的收口提交），没完成的列为未完成。**不跑门禁、不做验收、不 push、不发版、不写 changelog。**
 - 结束汇报：逐篇的落地 commit、评审轮次与裁定、被驳回/反驳的要点、未解决的"建议"项、未完成项，以及那句"验收证据来自写手与审阅的报告，Lead 未亲自复现"。
 
 ## 审阅标准（写手与审阅共享）
