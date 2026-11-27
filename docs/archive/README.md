@@ -1,11 +1,9 @@
 # archive（历史 backup）
 
-本目录内容**不是**现行产品规范，仅作决策追溯与事故回顾。
+本目录内容**不是**现行产品规范，仅保留早期实现与政策原文；历史 RFC、审计与调研笔记已删除，需要时查 git 历史。
 
 | 子路径 | 内容 |
 | :----- | :--- |
-| `bugs/` | 历史审计与 bug 记录 |
-| `reference/` | 调研笔记（分层窗口、电池 API 等） |
 | `IMPLEMENTATION.md` | 早期实现说明 |
 | `unsafe-code-policy.md` | 完整 unsafe 政策原文 |
 | `ai-review-guidelines.md` | 旧 AI 审查清单 |
