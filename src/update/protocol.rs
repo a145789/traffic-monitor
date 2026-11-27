@@ -425,16 +425,13 @@ impl UpdateContext {
     }
 }
 
-/// worker 收尾判定：返回 true 表示本次检查已结束、调用方还需压缩内存。
+/// worker 收尾：按 [`should_reset_update_progress`] 的结论复位进行中标志。
 ///
-/// 判定本身抽成纯函数（[`should_reset_update_progress`]）以便单测；
-/// 本函数只负责把结论落到全局标志上。
-pub(super) fn reset_update_progress_after_check(outcome: &SubprocessOutcome) -> bool {
-    if !should_reset_update_progress(outcome.exit_signalled, outcome.exit_forwarded) {
-        return false;
+/// 判定本身抽成纯函数以便单测；本函数只负责把结论落到全局标志上。
+pub(super) fn reset_update_progress_after_check(outcome: &SubprocessOutcome) {
+    if should_reset_update_progress(outcome.exit_signalled, outcome.exit_forwarded) {
+        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
     }
-    UPDATE_IN_PROGRESS.store(false, Ordering::Release);
-    true
 }
 
 /// 本次检查结束后是否必须复位进行中标志。
@@ -591,7 +588,7 @@ mod tests {
             exit_signalled: true,
             exit_forwarded: false,
         };
-        assert!(reset_update_progress_after_check(&outcome), "仍需收尾");
+        reset_update_progress_after_check(&outcome);
         assert!(!UPDATE_IN_PROGRESS.load(Ordering::Acquire));
     }
 

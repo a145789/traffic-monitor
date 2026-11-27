@@ -26,9 +26,8 @@ use crate::config::{
 };
 use crate::state::{ENABLE_AUTO_UPDATE, UPDATE_IN_PROGRESS};
 use crate::util::{
-    compact_and_trim, configure_background_process, log_event, message_box, refresh_debug_log_flag,
-    reg_read_dword, reg_read_string, reg_write_dword, reg_write_string, show_error, show_info,
-    to_wide,
+    configure_background_process, log_event, message_box, refresh_debug_log_flag, reg_read_dword,
+    reg_read_string, reg_write_dword, reg_write_string, show_error, show_info, to_wide,
 };
 
 use cache::get_temp_installer_path;
@@ -202,11 +201,7 @@ fn update_check_worker(is_manual: bool) {
         ));
     }
 
-    // 只有「读到 EXIT_MAIN」且消息已成功入队，主进程才会继续执行退出交接。
-    if !reset_update_progress_after_check(&outcome) {
-        return;
-    }
-    compact_and_trim();
+    reset_update_progress_after_check(&outcome);
 }
 
 fn should_use_error_cooldown(is_error: bool, busy: bool) -> bool {

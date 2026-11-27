@@ -2,7 +2,6 @@ use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-use windows::Win32::System::Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact};
 use windows::Win32::System::Power::HPOWERNOTIFY;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW, OpenMutexW,
@@ -580,39 +579,14 @@ pub fn reg_remove_value(subkey: &str, value_name: &str) -> bool {
 
 /// 修剪当前进程工作集（物理页面退到 Standby List）。
 ///
-/// 与 `compact_and_trim` 的区别：本函数**不**压缩堆，适合挂起、初始化后等一次性
-/// 场景调用，不会引发工作集反弹。
+/// 适合挂起、初始化后等一次性场景调用；不要用于常规周期性 trim，否则页面反复
+/// 进出 Standby，工作集可能反弹到更高水位。
 pub fn trim_working_set() {
     // SAFETY: GetCurrentProcess() 返回当前进程伪句柄，不需关闭；
     // (usize::MAX, usize::MAX) 是系统约定的工作集修剪命令。
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
-}
-
-/// 压缩进程**所有堆**并修剪工作集。
-///
-/// 与 `trim_working_set` 的区别：先遍历进程内所有堆（含 UCRT malloc 堆）调用 `HeapCompact`
-/// 将空闲页 decommit 归还 OS，再修剪工作集。Rust 默认分配器走 UCRT 的 `malloc` 堆，与
-/// `GetProcessHeap()` 是**不同的堆句柄**；只压缩默认堆会留下 UCRT 堆上已释放却未 decommit 的
-/// 内存。仅用于「大量临时堆分配已全部释放」的场景；**不可**用于常规周期性 trim，否则过度 decommit 会让工作集反弹到更高水位。
-pub fn compact_and_trim() {
-    // SAFETY:
-    // 1. GetProcessHeaps(None) 返回进程堆数量，无副作用。
-    // 2. 第二次调用传入足够大的缓冲区，OS 填充所有堆句柄。
-    // 3. HeapCompact(flags=0) 使用默认序列化，对多线程安全。
-    //    它合并空闲块并将整页空闲内存 decommit 归还 OS。
-    unsafe {
-        let count = GetProcessHeaps(&mut []);
-        if count > 0 {
-            let mut heaps = vec![windows::Win32::Foundation::HANDLE::default(); count as usize];
-            let actual = GetProcessHeaps(&mut heaps);
-            for heap in heaps.iter().take(actual as usize) {
-                let _ = HeapCompact(*heap, HEAP_FLAGS(0));
-            }
-        }
-    }
-    trim_working_set();
 }
 
 #[cfg(test)]
