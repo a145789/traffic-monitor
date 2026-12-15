@@ -56,7 +56,12 @@ pub const DEBUG_LOG_DISABLE_AFTER_FAILURES: u32 = 3;
 
 pub const DISPLAY_WIDTH: i32 = 160;
 pub const DISPLAY_HEIGHT: i32 = 32;
-pub const GAP: i32 = -3;
+/// 组件右缘与任务栏托盘区（`TrayNotifyWnd`）左缘之间的间距：96-DPI 基准，随实际 DPI 缩放。
+///
+/// 必须为非负值：负值会让组件窗口压进托盘区，文字右缘到托盘左缘的留白只剩
+/// `GAP + LAYOUT_SPEED_MARGIN`（负值时几乎贴住“显示隐藏图标”按钮）。
+/// 文字到托盘左缘的实际留白 = 本值 + `LAYOUT_SPEED_MARGIN`。
+pub const GAP: i32 = 4;
 
 // 两列的宽度刻意不设常量：列宽由当前字体实测字宽算出（`renderer::Layout::measure`）。
 // 固定像素列宽在字号/DPI 变化时只有两种结局——留白过多，或把最后一个字形裁掉。
