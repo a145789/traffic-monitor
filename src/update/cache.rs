@@ -5,6 +5,7 @@
 use std::os::windows::fs::OpenOptionsExt;
 
 use crate::config::{INSTALLER_CACHE_MAX_AGE_SECS, UPDATE_HELPER_STALE_SECS};
+use crate::util::app_data_dir;
 
 const TEMP_FILE_NAME: &str = "traffic-monitor-setup-temp.exe";
 /// 安装交接副本进程的文件名：每次交接由协调者把自身 exe 复制到此处再 re-exec。
@@ -13,25 +14,15 @@ const UPDATE_HELPER_FILE_NAME: &str = "traffic-monitor-update-helper.exe";
 /// 安装器文件以只读共享模式打开，阻止其他进程改写已校验文件。
 const FILE_SHARE_READ_ONLY: u32 = 0x0000_0001;
 
-/// 安装包缓存与交接副本的共同落盘目录。
-fn update_temp_dir() -> std::path::PathBuf {
-    // var_os + PathBuf::from 无损：LOCALAPPDATA 含非 Unicode 可解码字符时，
-    // var 会因非法 Unicode 返回 Err 而误走 temp 回退，有损中转则替换字符。
-    std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Traffic Monitor")
-}
-
 pub(super) fn get_temp_installer_path() -> std::path::PathBuf {
-    update_temp_dir().join(TEMP_FILE_NAME)
+    app_data_dir().join(TEMP_FILE_NAME)
 }
 
 /// 安装交接副本进程的落盘路径：与安装包缓存同目录。
 /// 副本不是缓存——它是每次交接临时落盘的自身副本；残留由 [`init_cleanup_temp`] 按
 /// [`UPDATE_HELPER_STALE_SECS`] 年龄门控清理（门控理由见该函数注释）。
 pub(super) fn get_update_helper_path() -> std::path::PathBuf {
-    update_temp_dir().join(UPDATE_HELPER_FILE_NAME)
+    app_data_dir().join(UPDATE_HELPER_FILE_NAME)
 }
 
 pub(super) fn open_locked_installer(path: &std::path::Path) -> std::io::Result<std::fs::File> {

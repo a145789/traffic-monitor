@@ -8,8 +8,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, HWND_TOP, IsWindow, LWA_COLORKEY, RegisterClassExW,
     SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WNDCLASSEXW, WNDPROC, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -17,7 +17,9 @@ use crate::config::{
     COLOR_KEY, DISPLAY_HEIGHT, DISPLAY_WIDTH, GAP, WATCHDOG_CLASS, WINDOW_CLASS, WINDOW_TITLE,
 };
 use crate::state::DPI_DIRTY;
-use crate::util::{AtomicHwnd, diag, dpi_scaled, log_event, module_instance};
+use crate::util::{
+    AtomicHwnd, clear_failure, diag, dpi_scaled, log_event, module_instance, report_failure_once,
+};
 
 static TASKBAR_HWND: AtomicHwnd = AtomicHwnd::new();
 /// 看门狗窗口句柄；`None` 表示尚未创建。
@@ -276,6 +278,31 @@ fn calc_widget_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     Some((display_x, display_y, display_width, display_height))
 }
 
+/// 设置窗口长指针样式并判别失败。
+///
+/// `SetWindowLongPtrW` 返回前值，0 既可能表示「前值就是 0」也可能表示失败：必须先
+/// `SetLastError(0)` 再调用，事后用 `GetLastError` 才能可靠区分。该 API 不以 `Result`
+/// 表达失败，本协议是唯一判别途径。
+fn set_window_long_checked(
+    hwnd: HWND,
+    index: WINDOW_LONG_PTR_INDEX,
+    value: isize,
+    action: &str,
+) -> Result<(), String> {
+    // SAFETY: hwnd 为调用方已校验有效的窗口句柄；两个 API 都是同步调用，不保留参数
+    // 指针，也不解引用调用方内存。
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        if SetWindowLongPtrW(hwnd, index, value) == 0 {
+            let last = GetLastError();
+            if last.0 != 0 {
+                return Err(format!("{action}失败: 0x{:08X}", last.0));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 执行完整嵌入序列。成功即分层属性已就位、窗口可见。
 ///
 /// 失败返回具体原因，**不弹框**：文案与是否提示由调用方决定——首轮嵌入需提示用户，而
@@ -303,33 +330,21 @@ pub fn embed_in_taskbar(hwnd: HWND) -> Result<(), String> {
         // SetLastError 协议，见下方。
         SetParent(hwnd, Some(h_taskbar)).map_err(|e| format!("SetParent 嵌入任务栏失败: {e:?}"))?;
 
-        // SetWindowLongPtrW 返回前值，0 既可能表示"前值就是 0"也可能表示失败，必须先
-        // SetLastError(0) 再调用，事后用 GetLastError 才能可靠区分。勿改为读返回的 Err：
-        // 该 API 不以 Result 表达失败，本协议是唯一判别途径。
-        // TODO(dedup-setlong): 本段与下方 GWL_EXSTYLE 段的判别协议可抽同一 helper 收口；
-        // 为保住嵌入五步序列的逐字可核对性，暂各留一份。
-        SetLastError(WIN32_ERROR(0));
-        let prev_style = SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_CHILD.0 | WS_VISIBLE.0) as isize);
-        if prev_style == 0 {
-            let last = GetLastError();
-            if last.0 != 0 {
-                return Err(format!("覆盖 GWL_STYLE 失败: 0x{:08X}", last.0));
-            }
-        }
+        // 样式覆盖走 `set_window_long_checked` 的失败判别协议；五步顺序见上。
+        set_window_long_checked(
+            hwnd,
+            GWL_STYLE,
+            (WS_CHILD.0 | WS_VISIBLE.0) as isize,
+            "覆盖 GWL_STYLE",
+        )?;
 
         let current_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetLastError(WIN32_ERROR(0));
-        let prev_ex = SetWindowLongPtrW(
+        set_window_long_checked(
             hwnd,
             GWL_EXSTYLE,
             current_ex_style | (WS_EX_LAYERED.0 as isize),
-        );
-        if prev_ex == 0 {
-            let last = GetLastError();
-            if last.0 != 0 {
-                return Err(format!("重新应用 WS_EX_LAYERED 失败: 0x{:08X}", last.0));
-            }
-        }
+            "重新应用 WS_EX_LAYERED",
+        )?;
 
         SetWindowPos(
             hwnd,
@@ -427,25 +442,15 @@ pub fn reembed_if_lost(hwnd: HWND) -> bool {
 /// 记录本轮失败：同一原因只记首条，原因变化才再记一条；日志在状态提交后写，
 /// 保证「写日志失败」不会反过来影响去重状态。
 fn report_reembed_failure(reason: &str) {
-    LAST_REEMBED_FAILURE.with(|last| {
-        let mut last = last.borrow_mut();
-        if last.as_deref() == Some(reason) {
-            return;
-        }
-        *last = Some(reason.to_string());
+    if report_failure_once(&LAST_REEMBED_FAILURE, reason) {
         log_event!("周期重嵌入任务栏失败: {reason}");
-    });
+    }
 }
 
 /// 清空上次失败原因（成功或本就已嵌入）。与 `report_reembed_failure` 共用同一份状态，
 /// 这是「恢复后再失败仍要记一条」的前提。
 fn clear_reembed_failure() {
-    LAST_REEMBED_FAILURE.with(|last| {
-        let mut last = last.borrow_mut();
-        if last.is_some() {
-            *last = None;
-        }
-    });
+    clear_failure(&LAST_REEMBED_FAILURE);
 }
 
 /// 窗口父级是否仍是当前任务栏。explorer 崩溃（非干净退出）时任务栏句柄失效而子

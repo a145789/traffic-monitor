@@ -47,7 +47,8 @@ pub const REG_PATH_PERSONALIZE: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 /// 调试日志开关（DWORD：1=开，0/缺失=关，见 `util::log_event!`）。
 pub const REG_VALUE_DEBUG_LOG: &str = "EnableDebugLog";
-pub const DEBUG_LOG_DIR_NAME: &str = "Traffic Monitor";
+/// `%LOCALAPPDATA%` 下本组件的共享数据目录名：调试日志与更新缓存/交接副本都落在这里。
+pub const APP_DATA_DIR_NAME: &str = "Traffic Monitor";
 pub const DEBUG_LOG_FILE_NAME: &str = "debug.log";
 pub const DEBUG_LOG_MAX_BYTES: u64 = 256 * 1024;
 /// 连续写失败达此次数即在进程内自动关开关（注册表值不动，重启后重载）。

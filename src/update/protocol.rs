@@ -27,7 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::{PARENT_PID_ARG, PARENT_START_ARG, UPDATE_MUTEX_NAME, WM_USER_UPDATE_ACTION};
 use crate::state::UPDATE_IN_PROGRESS;
-use crate::util::{acquire_exclusive_mutex, log_event, win32_code_from_hresult, win32_error_code};
+use crate::util::{
+    acquire_exclusive_mutex, filetime_to_u64, log_event, win32_code_from_hresult, win32_error_code,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UpdateAction {
@@ -224,11 +226,6 @@ pub(crate) fn acquire_update_mutex() -> Option<crate::ffi_guard::MutexGuard> {
     acquire_exclusive_mutex(UPDATE_MUTEX_NAME, |e| {
         log_event!("创建更新互斥量失败: {e}");
     })
-}
-
-/// `GetProcessTimes` 的 `FILETIME` 转 `u64`（高 32 位在前）。
-fn filetime_to_u64(time: FILETIME) -> u64 {
-    ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
 }
 
 /// 读取指定进程的创建时刻；读取失败返回 None（调用方按无法判定处理）。

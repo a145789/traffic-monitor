@@ -6,6 +6,7 @@ use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use crate::state::{CPU_USAGE, MEM_USAGE};
+use crate::util::filetime_to_u64;
 
 // 上次 CPU 采样基线。`None` 即无基线：数据结构本身表达「基线存在与否」，
 // 不另设初始化标志。仅 UI 线程读写（`TIMER_ID_CPU_MEM` tick 与
@@ -23,11 +24,6 @@ struct CpuTimes {
 
 pub fn reset_cpu_baseline() {
     CPU_BASELINE.with(|baseline| baseline.set(None));
-}
-
-/// `FILETIME`（高低 32 位）拼为 100ns 滴答计数的 `u64`。
-fn filetime_to_u64(ft: FILETIME) -> u64 {
-    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
 
 /// 采样 `GetSystemTimes`，更新 `CPU_USAGE`。

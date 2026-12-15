@@ -19,7 +19,7 @@ use crate::power::{ensure_power_notifications, ensure_session_notification, rear
 use crate::state::DPI_DIRTY;
 use crate::suspend::{heal_stale_suspend, retry_missing_timers};
 use crate::tray::ensure_tray_icon;
-use crate::util::{diag, log_event};
+use crate::util::{clear_failure, diag, log_event, report_failure_once};
 use crate::window::{
     align_window_size_to, embed_in_taskbar, invalidate_last_rect, resize_embedded_window,
     watchdog_hwnd,
@@ -262,26 +262,16 @@ fn rearm_tray_and_session_capabilities(hwnd: HWND) -> CapabilityRearm {
 /// 同一套「失败序列去重」纪律；每轮一条会把日志刷成噪声并高频触发环形截断。日志在状态
 /// 提交后写，保证「写日志失败」不会反过来影响去重状态。
 fn report_dpi_failure(reason: &str) {
-    LAST_DPI_FAILURE.with(|last| {
-        let mut last = last.borrow_mut();
-        if last.as_deref() == Some(reason) {
-            return;
-        }
-        *last = Some(reason.to_string());
+    if report_failure_once(&LAST_DPI_FAILURE, reason) {
         diag!("DPI 恢复: {reason}");
         log_event!("DPI 恢复: {reason}");
-    });
+    }
 }
 
 /// 清空上次 DPI 失败原因（事务成功）。与 [`report_dpi_failure`] 共用同一份状态，
 /// 这是「恢复后再失败仍要记一条」的前提。
 fn clear_dpi_failure() {
-    LAST_DPI_FAILURE.with(|last| {
-        let mut last = last.borrow_mut();
-        if last.is_some() {
-            *last = None;
-        }
-    });
+    clear_failure(&LAST_DPI_FAILURE);
 }
 
 /// DPI 收敛入口：把渲染资源与窗口几何一起推到当前有效 DPI。

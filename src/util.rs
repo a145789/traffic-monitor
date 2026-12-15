@@ -1,6 +1,10 @@
+use std::cell::RefCell;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
+use std::thread::LocalKey;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND,
+};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Power::HPOWERNOTIFY;
 use windows::Win32::System::Threading::{
@@ -18,7 +22,7 @@ use windows::core::PCWSTR;
 use windows_registry::CURRENT_USER;
 
 use crate::config::{
-    APP_TITLE, DEBUG_LOG_DIR_NAME, DEBUG_LOG_DISABLE_AFTER_FAILURES, DEBUG_LOG_FILE_NAME,
+    APP_DATA_DIR_NAME, APP_TITLE, DEBUG_LOG_DISABLE_AFTER_FAILURES, DEBUG_LOG_FILE_NAME,
     DEBUG_LOG_MAX_BYTES, REG_PATH_APP, REG_VALUE_DEBUG_LOG,
 };
 
@@ -64,6 +68,12 @@ pub fn os_to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
 /// 会因二次舍入差一像素，故保持宽度推导以逐像素不变。
 pub fn dpi_scaled(base: i32, dpi: u32) -> i32 {
     ((base as f64) * (dpi as f64) / 96.0).round() as i32
+}
+
+/// `FILETIME`（高低 32 位）拼为 100ns 滴答计数的 `u64`（高 32 位在前）。
+/// CPU 采样（`GetSystemTimes`）与进程创建时刻复核（`GetProcessTimes`）共用。
+pub fn filetime_to_u64(ft: FILETIME) -> u64 {
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
 
 /// 把 `windows::core::Error` 携带的 `HRESULT` 折回裸 Win32 错误码。
@@ -457,17 +467,50 @@ fn failures_should_disable(consec_failures: u32) -> bool {
     consec_failures >= DEBUG_LOG_DISABLE_AFTER_FAILURES
 }
 
-/// 日志完整路径。`LOCALAPPDATA` 缺失时回退 temp（与安装包缓存同策略）；
-/// 含非 Unicode 字符时 `var_os` 无损直转，不经 `String` 中转。
-fn debug_log_path() -> std::path::PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
+/// 失败序列去重：同一原因只记首条，原因变化或恢复后再失败才再记一条。
+///
+/// 周期重试路径（重嵌入、DPI 事务）每轮都会带着同一原因回来，逐轮记日志会把唯一的
+/// 现场通道刷成噪声。状态在返回前提交，调用方据返回值决定是否写日志——日志写入失败
+/// 不会反过来影响去重状态。
+pub fn report_failure_once(slot: &'static LocalKey<RefCell<Option<String>>>, reason: &str) -> bool {
+    slot.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.as_deref() == Some(reason) {
+            return false;
+        }
+        *last = Some(reason.to_string());
+        true
+    })
+}
+
+/// 清空上次失败原因（成功或本就无需提交）。与 [`report_failure_once`] 共用同一份状态，
+/// 这是「恢复后再失败仍要记一条」的前提。
+pub fn clear_failure(slot: &'static LocalKey<RefCell<Option<String>>>) {
+    slot.with(|last| {
+        *last.borrow_mut() = None;
+    });
+}
+
+/// `%LOCALAPPDATA%`；缺失时回退 temp（安装包缓存同策略）。含非 Unicode 可解码字符时
+/// `var_os` 无损直转，不经 `String` 中转。
+fn local_appdata_base() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    debug_log_path_for_base(&base)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// `%LOCALAPPDATA%\Traffic Monitor`：调试日志与更新缓存/交接副本的共享落盘目录。
+pub fn app_data_dir() -> std::path::PathBuf {
+    local_appdata_base().join(APP_DATA_DIR_NAME)
+}
+
+/// 日志完整路径。
+fn debug_log_path() -> std::path::PathBuf {
+    debug_log_path_for_base(&local_appdata_base())
 }
 
 fn debug_log_path_for_base(base: &std::path::Path) -> std::path::PathBuf {
-    base.join(DEBUG_LOG_DIR_NAME).join(DEBUG_LOG_FILE_NAME)
+    base.join(APP_DATA_DIR_NAME).join(DEBUG_LOG_FILE_NAME)
 }
 
 fn append_debug_log(path: &std::path::Path, line: &str) -> std::io::Result<()> {
