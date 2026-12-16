@@ -4,11 +4,12 @@ use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush,
-    DRAW_TEXT_FORMAT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, FillRect, GetTextExtentPoint32W, GetWindowDC, HBITMAP, HBRUSH, HDC,
-    HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, NONANTIALIASED_QUALITY, ReleaseDC, SRCCOPY,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DRAW_TEXT_FORMAT, DT_LEFT, DT_RIGHT, DeleteDC, DeleteObject, ETO_CLIPPED, ExtTextOutW,
+    FillRect, GetTextExtentPoint32W, GetTextMetricsW, GetWindowDC, HBITMAP, HBRUSH, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, LOGFONTW, NONANTIALIASED_QUALITY, ReleaseDC, SRCCOPY, SelectObject,
+    SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
+use windows::core::PCWSTR;
 
 use crate::config::{
     COLOR_DARK_TEXT, COLOR_KEY, COLOR_LIGHT_TEXT, DISPLAY_HEIGHT, DISPLAY_WIDTH, FONT_BASE_SIZE,
@@ -341,7 +342,7 @@ impl Renderer {
                 Err(e) => return Err(e.to_string()),
             };
 
-        // 7. 设置背景模式为透明，便于 DrawTextW 与位图 blit 保留透明色键。
+        // 7. 设置背景模式为透明，便于文本绘制与位图 blit 保留透明色键。
         // SAFETY: dc.0 有效。
         unsafe {
             let _ = SetBkMode(dc.0, TRANSPARENT);
@@ -457,79 +458,125 @@ impl Renderer {
 
         // 网速列：箭头左对齐，速率从箭头列右边界起右对齐——速率矩形按最宽文本预留，
         // 任何量级的数字都只在矩形内向左长，碰不到箭头。
-        let mut rc_up_arrow = RECT {
+        let rc_up_arrow = RECT {
             left: layout.arrow_left,
             top: 0,
             right: layout.arrow_right,
             bottom: layout.half_height,
         };
-        let mut up_arrow = ARROW_UP;
-        draw_text(self.hdc_mem, &mut up_arrow, &mut rc_up_arrow, DT_LEFT);
+        draw_text(
+            self.hdc_mem,
+            &ARROW_UP,
+            &rc_up_arrow,
+            DT_LEFT,
+            layout.top_text_y,
+        );
 
-        let mut rc_up_val = RECT {
+        let rc_up_val = RECT {
             left: layout.arrow_right,
             top: 0,
             right: layout.speed_right,
             bottom: layout.half_height,
         };
         let up_val = Self::format_speed_wide(&mut self.buf, &mut self.scratch, values.speed_up);
-        draw_text(self.hdc_mem, up_val, &mut rc_up_val, DT_RIGHT);
+        draw_text(
+            self.hdc_mem,
+            up_val,
+            &rc_up_val,
+            DT_RIGHT,
+            layout.top_text_y,
+        );
 
-        let mut rc_down_arrow = RECT {
+        let rc_down_arrow = RECT {
             left: layout.arrow_left,
             top: layout.half_height,
             right: layout.arrow_right,
             bottom: self.height,
         };
-        let mut down_arrow = ARROW_DOWN;
-        draw_text(self.hdc_mem, &mut down_arrow, &mut rc_down_arrow, DT_LEFT);
+        draw_text(
+            self.hdc_mem,
+            &ARROW_DOWN,
+            &rc_down_arrow,
+            DT_LEFT,
+            layout.bottom_text_y,
+        );
 
-        let mut rc_down_val = RECT {
+        let rc_down_val = RECT {
             left: layout.arrow_right,
             top: layout.half_height,
             right: layout.speed_right,
             bottom: self.height,
         };
         let down_val = Self::format_speed_wide(&mut self.buf, &mut self.scratch, values.speed_down);
-        draw_text(self.hdc_mem, down_val, &mut rc_down_val, DT_RIGHT);
+        draw_text(
+            self.hdc_mem,
+            down_val,
+            &rc_down_val,
+            DT_RIGHT,
+            layout.bottom_text_y,
+        );
 
         // CPU/MEM 列：标签从各自实测起点左对齐画到同一个右缘（冒号同列），数值在
         // 固定宽度字段内右对齐——位数变化只向左长，`%` 永远停在同一列。
         let cpu_label = Self::format_label_wide(&mut self.buf, "CPU");
-        let mut rc_cpu_label = RECT {
+        let rc_cpu_label = RECT {
             left: layout.cpu_label_left,
             top: 0,
             right: layout.label_right + 1,
             bottom: layout.half_height,
         };
-        draw_text(self.hdc_mem, cpu_label, &mut rc_cpu_label, DT_LEFT);
+        draw_text(
+            self.hdc_mem,
+            cpu_label,
+            &rc_cpu_label,
+            DT_LEFT,
+            layout.top_text_y,
+        );
 
         let cpu_value = Self::format_percent_wide(&mut self.buf, &mut self.scratch, values.cpu);
-        let mut rc_cpu_value = RECT {
+        let rc_cpu_value = RECT {
             left: layout.value_left,
             top: 0,
             right: layout.value_right + 1,
             bottom: layout.half_height,
         };
-        draw_text(self.hdc_mem, cpu_value, &mut rc_cpu_value, DT_RIGHT);
+        draw_text(
+            self.hdc_mem,
+            cpu_value,
+            &rc_cpu_value,
+            DT_RIGHT,
+            layout.top_text_y,
+        );
 
         let mem_label = Self::format_label_wide(&mut self.buf, "MEM");
-        let mut rc_mem_label = RECT {
+        let rc_mem_label = RECT {
             left: layout.mem_label_left,
             top: layout.half_height,
             right: layout.label_right + 1,
             bottom: self.height,
         };
-        draw_text(self.hdc_mem, mem_label, &mut rc_mem_label, DT_LEFT);
+        draw_text(
+            self.hdc_mem,
+            mem_label,
+            &rc_mem_label,
+            DT_LEFT,
+            layout.bottom_text_y,
+        );
 
         let mem_value = Self::format_percent_wide(&mut self.buf, &mut self.scratch, values.mem);
-        let mut rc_mem_value = RECT {
+        let rc_mem_value = RECT {
             left: layout.value_left,
             top: layout.half_height,
             right: layout.value_right + 1,
             bottom: self.height,
         };
-        draw_text(self.hdc_mem, mem_value, &mut rc_mem_value, DT_RIGHT);
+        draw_text(
+            self.hdc_mem,
+            mem_value,
+            &rc_mem_value,
+            DT_RIGHT,
+            layout.bottom_text_y,
+        );
 
         // 把内存 DC 内容一次性 blit 到目标窗口 DC。
         // SAFETY: hdc 为调用方在本次同步调用期间有效的目标 DC，self.hdc_mem 为本结构体独占的内存 DC；
@@ -662,6 +709,10 @@ struct Layout {
     arrow_right: i32,
     speed_right: i32,
     half_height: i32,
+    /// 上下两行文本的顶边 y：`(行高 - tmHeight) / 2` 的整数除（向零截断），与旧
+    /// `DrawTextW(DT_VCENTER|DT_SINGLELINE)` 的垂直居中逐像素一致，随 DPI 重算缓存。
+    top_text_y: i32,
+    bottom_text_y: i32,
 }
 
 impl Layout {
@@ -694,6 +745,15 @@ impl Layout {
                 .unwrap_or(0)
         };
 
+        // 单行文本的垂直居中位置取自当前字体的 tmHeight：与旧 DrawTextW 的
+        // DT_VCENTER 算法 `top + (行高 - tmHeight) / 2` 一致（负值向零截断）。
+        let mut tm = TEXTMETRICW::default();
+        // SAFETY: hdc 有效且已选入目标字体；tm 在栈上，GetTextMetricsW 同步写入。
+        unsafe {
+            let _ = GetTextMetricsW(hdc, &mut tm);
+        }
+        let half_height = height / 2;
+
         let label_right = (LAYOUT_LEFT_MARGIN as f64 * scale).round() as i32 + label_width;
         let value_left = label_right + (LAYOUT_VALUE_GAP as f64 * scale).round() as i32;
         let value_right = value_left + value_width;
@@ -709,24 +769,40 @@ impl Layout {
             arrow_left,
             arrow_right: arrow_left + arrow_width,
             speed_right,
-            half_height: height / 2,
+            half_height,
+            top_text_y: (half_height - tm.tmHeight) / 2,
+            bottom_text_y: half_height + ((height - half_height) - tm.tmHeight) / 2,
         }
     }
 }
 
-fn draw_text(hdc: HDC, text: &mut [u16], rect: &mut RECT, align: DRAW_TEXT_FORMAT) {
-    // windows crate 按切片长度传 cchText：尾 NUL 会被当成一个有 advance 的字符，
-    // DT_RIGHT 下整条文本左移一个默认字形宽、最宽文本左缘被裁。与 measure_wide
-    // 同一口径截掉尾 NUL，量宽与绘制才一致。
+/// 用 `ExtTextOutW` 绘制单行文本，位置与旧 `DrawTextW(DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX)`
+/// 逐像素一致（由 `ext_text_out_matches_draw_text_pixels_across_dpi` 锁定）：纵向坐标由
+/// `Layout` 按 `(行高 - tmHeight) / 2` 预计算；左对齐 `x = rect.left`，右对齐
+/// `x = rect.right - 实测字宽`；`ETO_CLIPPED` 保留按矩形裁剪的语义。
+/// `ExtTextOutW` 不做 `&` 前缀解析，等价于 `DT_NOPREFIX`。
+fn draw_text(hdc: HDC, text: &[u16], rect: &RECT, align: DRAW_TEXT_FORMAT, text_y: i32) {
+    // 与 measure_wide 同一口径截掉尾 NUL：ExtTextOutW 的 c 参数按码元数传入，
+    // 含尾 NUL 会多画一个字符。
     let len = text.len().saturating_sub(1);
-    // SAFETY: hdc 有效；rect 在栈上；text 为 NUL 结尾的 UTF-16 缓冲区，截掉尾 NUL
-    // 后仍落在同一缓冲区内，DrawTextW 不保留指针。
+    let slice = &text[..len];
+    let x = if align == DT_RIGHT {
+        rect.right - measure_wide(hdc, text)
+    } else {
+        rect.left
+    };
+    // SAFETY: hdc 有效；rect 在栈上且调用期间有效；slice 落在 NUL 结尾的 text 缓冲区内，
+    // 长度不含尾 NUL；ExtTextOutW 为同步调用，不保留指针。
     unsafe {
-        let _ = DrawTextW(
+        let _ = ExtTextOutW(
             hdc,
-            &mut text[..len],
-            rect,
-            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | align,
+            x,
+            text_y,
+            ETO_CLIPPED,
+            Some(rect),
+            PCWSTR(slice.as_ptr()),
+            slice.len() as u32,
+            None,
         );
     }
 }
@@ -1257,5 +1333,195 @@ mod tests {
         // 收尾：把 stock 选回 DC 让 old_bitmap 脱离 DC，OwnedGdi 的 Drop 才删得掉。
         // SAFETY: dc.0 有效；stock 是上面换出的原选中对象，仍然有效。
         assert!(!unsafe { SelectObject(dc.0, stock) }.is_invalid());
+    }
+
+    /// 新绘制原语 `draw_text`（`ExtTextOutW`）与旧 `DrawTextW(DT_VCENTER|DT_SINGLELINE|
+    /// DT_NOPREFIX)` 的逐像素等价回归：跨 DPI 字号、各列矩形与代表性文本（标签/百分比/
+    /// 各档网速/箭头）对比整幅位图字节，任何对齐或垂直居中偏差都会变红。
+    #[test]
+    fn ext_text_out_matches_draw_text_pixels_across_dpi() {
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DT_NOPREFIX,
+            DT_SINGLELINE, DT_VCENTER, DrawTextW,
+        };
+
+        let samples = [
+            "CPU:",
+            "MEM:",
+            "0%",
+            "5%",
+            "100%",
+            "0 B/s",
+            "1023 KB/s",
+            "1023 MB/s",
+            "4 GB/s",
+            "↑",
+            "↓",
+        ];
+
+        for dpi in [96u32, 120, 144, 168, 192, 240, 288, 384] {
+            let width = dpi_scaled(DISPLAY_WIDTH, dpi);
+            let height = dpi_scaled(DISPLAY_HEIGHT, dpi);
+            let font_size = dpi_scaled(FONT_BASE_SIZE, dpi);
+
+            let dc =
+                OwnedGdi::new(unsafe { CreateCompatibleDC(None) }).expect("测试环境 GDI 不可用");
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: bmi 为合法的 32bpp 顶朝下 DIB 描述；bits 由 API 写出且生命周期覆盖本用例。
+            let dib =
+                unsafe { CreateDIBSection(Some(dc.0), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+                    .expect("测试环境无法创建 DIB 位图");
+            assert!(!bits.is_null(), "CreateDIBSection 未返回像素指针");
+            // SAFETY: dc.0 有效；dib 未被任何 DC 选中。
+            let old_bitmap = unsafe { SelectObject(dc.0, dib.into()) };
+            assert!(!old_bitmap.is_invalid(), "无法选入 DIB 位图");
+            let font = OwnedGdi::new(create_font(font_size)).expect("测试环境 GDI 不可用");
+            // SAFETY: dc.0 有效；font.0 未被任何 DC 选中。
+            let old_font = unsafe { SelectObject(dc.0, font.0.into()) };
+            assert!(!old_font.is_invalid(), "无法选入字体");
+            let brush = OwnedGdi::new(unsafe { CreateSolidBrush(COLORREF(COLOR_KEY)) })
+                .expect("测试环境 GDI 不可用");
+            // SAFETY: dc.0 有效，设置绘制属性为同步调用。
+            unsafe {
+                let _ = SetBkMode(dc.0, TRANSPARENT);
+                let _ = SetTextColor(dc.0, COLORREF(0x00FFFFFF));
+            }
+
+            let layout = Layout::measure(dc.0, width, height);
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            let clear = || {
+                // SAFETY: dc.0 有效；full 与 brush 在本用例内有效。
+                unsafe {
+                    let _ = FillRect(dc.0, &full, brush.0);
+                }
+            };
+            let snapshot = || -> Vec<u8> {
+                // SAFETY: bits 指向 width*height*4 字节的 DIB 像素区，生命周期覆盖本用例。
+                unsafe {
+                    std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize)
+                        .to_vec()
+                }
+            };
+
+            let cases = [
+                (
+                    RECT {
+                        left: layout.cpu_label_left,
+                        top: 0,
+                        right: layout.label_right + 1,
+                        bottom: layout.half_height,
+                    },
+                    DT_LEFT,
+                    layout.top_text_y,
+                ),
+                (
+                    RECT {
+                        left: layout.mem_label_left,
+                        top: layout.half_height,
+                        right: layout.label_right + 1,
+                        bottom: height,
+                    },
+                    DT_LEFT,
+                    layout.bottom_text_y,
+                ),
+                (
+                    RECT {
+                        left: layout.value_left,
+                        top: 0,
+                        right: layout.value_right + 1,
+                        bottom: layout.half_height,
+                    },
+                    DT_RIGHT,
+                    layout.top_text_y,
+                ),
+                (
+                    RECT {
+                        left: layout.value_left,
+                        top: layout.half_height,
+                        right: layout.value_right + 1,
+                        bottom: height,
+                    },
+                    DT_RIGHT,
+                    layout.bottom_text_y,
+                ),
+                (
+                    RECT {
+                        left: layout.arrow_right,
+                        top: 0,
+                        right: layout.speed_right,
+                        bottom: layout.half_height,
+                    },
+                    DT_RIGHT,
+                    layout.top_text_y,
+                ),
+                (
+                    RECT {
+                        left: layout.arrow_left,
+                        top: layout.half_height,
+                        right: layout.arrow_right,
+                        bottom: height,
+                    },
+                    DT_LEFT,
+                    layout.bottom_text_y,
+                ),
+            ];
+
+            let mut wide: Vec<u16> = Vec::with_capacity(32);
+            for sample in samples {
+                wide.clear();
+                wide.extend(sample.encode_utf16());
+                wide.push(0);
+                for (rect, align, text_y) in cases {
+                    clear();
+                    draw_text(dc.0, &wide, &rect, align, text_y);
+                    let new_pixels = snapshot();
+
+                    clear();
+                    let mut legacy = wide.clone();
+                    let len = legacy.len().saturating_sub(1);
+                    let mut rc = rect;
+                    // SAFETY: dc.0 有效；legacy 缓冲与 rc 在同步调用期间有效。
+                    unsafe {
+                        let _ = DrawTextW(
+                            dc.0,
+                            &mut legacy[..len],
+                            &mut rc,
+                            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | align,
+                        );
+                    }
+                    let legacy_pixels = snapshot();
+
+                    assert_eq!(
+                        new_pixels, legacy_pixels,
+                        "dpi={dpi} sample={sample:?} align={} rect=({},{},{},{}) 与 DrawTextW 像素不一致",
+                        align.0, rect.left, rect.top, rect.right, rect.bottom
+                    );
+                }
+            }
+
+            // SAFETY: 还原选入对象后再释放独占位图/字体/DC，与 Drop 释放序一致。
+            unsafe {
+                let _ = SelectObject(dc.0, old_font);
+                let _ = SelectObject(dc.0, old_bitmap);
+                let _ = DeleteObject(dib.into());
+            }
+        }
     }
 }
