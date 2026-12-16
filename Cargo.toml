@@ -32,7 +32,7 @@ windows = { version = "0.62", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinHttp",
-    "Win32_Networking_WinSock", # IpHelper::GetAdaptersAddresses 内部依赖此 feature
+    "Win32_Networking_WinSock", # ADDRESS_FAMILY/AF_UNSPEC 与 NotifyIpInterfaceChange 的 feature 门控
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_UI_HiDpi",

@@ -1,17 +1,14 @@
-//! 网卡流量采样：接口过滤、虚拟网卡黑名单缓存、断网/恢复判定。
+//! 网卡流量采样：接口过滤、虚拟网卡偏好判定、断网/恢复判定。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
-use windows::Win32::Foundation::{
-    ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM, WPARAM,
-};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::NetworkManagement::IpHelper::{
-    CancelMibChangeNotify2, FreeMibTable, GET_ADAPTERS_ADDRESSES_FLAGS, GetAdaptersAddresses,
-    GetIfEntry2, GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_WWANPP,
-    IF_TYPE_WWANPP2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IPINTERFACE_ROW,
-    MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
+    CancelMibChangeNotify2, FreeMibTable, GetIfEntry2, GetIfTable2, IF_TYPE_ETHERNET_CSMACD,
+    IF_TYPE_IEEE80211, IF_TYPE_WWANPP, IF_TYPE_WWANPP2, MIB_IF_ROW2, MIB_IF_TABLE2,
+    MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
 };
 use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
@@ -30,7 +27,7 @@ use crate::util::{diag, log_event};
 /// 除以太网/WiFi 外必须含蜂窝物理承载 `WWANPP`（GSM 系）/`WWANPP2`（CDMA 系）：LTE/5G 模块
 /// 的流量由这两个类型承载，漏放会让网速恒显示 0。两者同为 NDIS 定义的物理承载类型，一并放行。
 /// 刻意不含 `IF_TYPE_PPP`(23)：拨号/PPPoE 的 WAN Miniport 名字含 "ppp"，会先被
-/// [`is_virtual_friendly_name`] 黑名单拦下；该缺口需与黑名单策略一并决策。
+/// [`is_virtual_preferred_out`] 的虚拟偏好降级；该缺口需与偏好策略一并决策。
 const SUPPORTED_IF_TYPES: [u32; 4] = [
     IF_TYPE_ETHERNET_CSMACD,
     IF_TYPE_IEEE80211,
@@ -43,14 +40,12 @@ const SUPPORTED_IF_TYPES: [u32; 4] = [
 /// SDK 的位域布局（MSVC 小端，bit0 起）：bit0 `HardwareInterface`、bit1 `FilterInterface`、
 /// bit2 `ConnectorPresent`、bit3 `NotAuthenticated`、bit4 `NotMediaConnected`、bit5 `Paused`、
 /// bit6 `LowPower`、bit7 `EndPointInterface`。windows crate 只暴露 `_bitfield` 字节，故此处
-/// 按位定义唯一用到的掩码。
+/// 按位定义用到的掩码。
+const HARDWARE_INTERFACE_FLAG: u8 = 0x01;
 const FILTER_INTERFACE_FLAG: u8 = 0x02;
 
 thread_local! {
     static INTERFACE_HISTORY: RefCell<HashMap<u64, Sample>> = RefCell::new(HashMap::with_capacity(16));
-    // 值 + 可选时间戳：空名单即合法初值，None 表示从未刷新。
-    static VIRTUAL_BLACKLIST: RefCell<(HashSet<u64>, Option<Instant>)> =
-        RefCell::new((HashSet::new(), None));
     /// 本轮是否走了「零候选救回」；日志按进入该状态的那一次记一条（见
     /// `should_log_fallback`）。仅 UI 线程访问，故用 `Cell` 而非原子。
     static FALLBACK_ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -71,8 +66,9 @@ thread_local! {
 #[derive(Clone, Copy)]
 struct CachedInterface {
     luid: u64,
-    /// 重建时刻该 LUID 是否命中名字黑名单（虚拟网卡偏好）；每 tick 与 `OperStatus` 等
-    /// 动态判据一起参与 [`fill_candidates`]，保留既有零候选救回语义。
+    /// 重建时刻该接口是否属于「虚拟网卡偏好」：非硬件接口或名字命中虚拟设备关键字。
+    /// 只作偏好不决定生死，每 tick 与 `OperStatus` 等动态判据一起参与 [`fill_candidates`]，
+    /// 保留既有零候选救回语义。
     blacklisted: bool,
 }
 
@@ -194,8 +190,8 @@ fn cache_needs_rebuild() -> bool {
     invalidated || missing || stale
 }
 
-/// 全量枚举并重建候选缓存：收结构合格且当前 Up 的接口，记录 LUID 与重建时刻的名字黑名单
-/// 判定。只收 Up 接口是为了让每 tick 的 `GetIfEntry2` 次数与真实活跃候选数一致（Down 接口
+/// 全量枚举并重建候选缓存：收结构合格且当前 Up 的接口，记录 LUID 与重建时刻的虚拟网卡
+/// 偏好位。只收 Up 接口是为了让每 tick 的 `GetIfEntry2` 次数与真实活跃候选数一致（Down 接口
 /// 不应持续占用查询）；Down→Up 的成员变化由接口变更通知触发重建，低频刷新兜底。
 /// `GetIfTable2` 失败返回 false（调用方按采集不可用处理）。
 fn rebuild_cache() -> bool {
@@ -207,22 +203,16 @@ fn rebuild_cache() -> bool {
     }
 
     let table_wrapper = MibTable(table);
-    with_virtual_blacklist(|virtual_blacklist| {
-        let entries = build_cache_entries(table_wrapper.rows(), |luid| {
-            virtual_blacklist.contains(&luid)
-        });
-        CANDIDATE_CACHE.with(|cell| *cell.borrow_mut() = Some(entries));
-        CACHE_BUILT_AT.with(|built| built.set(Some(Instant::now())));
-    });
+    let entries = build_cache_entries(table_wrapper.rows());
+    CANDIDATE_CACHE.with(|cell| *cell.borrow_mut() = Some(entries));
+    CACHE_BUILT_AT.with(|built| built.set(Some(Instant::now())));
     true
 }
 
 /// 由全量枚举行构建缓存条目（纯函数，便于离线单测）：只保留 `is_valid_interface` 且当前 Up
-/// 的行，名字黑名单只记录为偏好位，供每周期 `fill_candidates` 的零候选救回使用。
-fn build_cache_entries(
-    rows: &[MIB_IF_ROW2],
-    is_blacklisted: impl Fn(u64) -> bool,
-) -> Vec<CachedInterface> {
+/// 的行，虚拟网卡偏好位由 `MIB_IF_ROW2` 自带字段（`HardwareInterface` + Alias/Description）
+/// 计算，供每周期 `fill_candidates` 的零候选救回使用。
+fn build_cache_entries(rows: &[MIB_IF_ROW2]) -> Vec<CachedInterface> {
     rows.iter()
         .filter(|row| is_valid_interface(row) && row.OperStatus == IfOperStatusUp)
         .map(|row| {
@@ -230,7 +220,7 @@ fn build_cache_entries(
             let luid = unsafe { row.InterfaceLuid.Value };
             CachedInterface {
                 luid,
-                blacklisted: is_blacklisted(luid),
+                blacklisted: is_virtual_preferred_out(row),
             }
         })
         .collect()
@@ -308,11 +298,11 @@ fn finish_collection(hwnd: HWND, rows: &[QueriedRow]) {
 }
 
 /// 候选收集 + 「零候选救回」的唯一实现（纯函数：只写 `out`，便于离线单测）。
-/// 类型白名单 + MAC + 排除过滤层是**承重判据**（决定生死），名字黑名单只是**偏好**：当承重判据
-/// 确有 up 接口、但一张都没通过名字黑名单时，退回忽略黑名单选卡并返回 true，否则虚拟化客户机
-/// （唯一网卡名字必含 `hyper-v` / `vmware` / `vbox`）会恒为 0 B/s 并被判成断网退避。仍只选一张、
-/// 仍由 `select_winner_interface` 每周期独立择大，不改「同一周期同一张卡、不累加、不跨周期
-/// 粘滞赢家」的不变量。类型/MAC 判据本身误杀救不回来；被拉黑接口并非唯一候选时不触发救回。
+/// 类型白名单 + MAC + 排除过滤层是**承重判据**（决定生死），虚拟网卡偏好只是**偏好**：当承重
+/// 判据确有 up 接口、但一张都没通过虚拟偏好筛选时，退回忽略偏好选卡并返回 true，否则虚拟化
+/// 客户机（唯一网卡为非硬件虚拟网口）会恒为 0 B/s 并被判成断网退避。仍只选一张、仍由
+/// `select_winner_interface` 每周期独立择大，不改「同一周期同一张卡、不累加、不跨周期粘滞
+/// 赢家」的不变量。类型/MAC 判据本身误杀救不回来；被标记偏好的接口并非唯一候选时不触发救回。
 /// 每周期对现取的行重新执行 `is_valid_interface` 与 `OperStatus == Up` 判定。
 fn fill_candidates(out: &mut HashMap<u64, (u64, u64)>, rows: &[QueriedRow]) -> bool {
     out.clear();
@@ -422,10 +412,11 @@ fn post_to_main(hwnd: HWND, msg: u32) {
     }
 }
 
-/// 类型白名单 + MAC 非零 + 排除过滤模块接口；虚拟网卡黑名单由调用方随后叠加。
+/// 类型白名单 + MAC 非零 + 排除过滤模块接口；虚拟网卡偏好由调用方随后叠加。
 ///
-/// 各判据不可互相替代：黑名单是名字关键字启发式，只认得已知虚拟设备名；类型白名单是显式的
-/// 产品范围声明，其增删须按类型逐个决策，不能靠名字兜底代替。
+/// 各判据不可互相替代：类型白名单是显式的产品范围声明，其增删须按类型逐个决策，不能靠
+/// 名字兜底代替；过滤层由系统标志 `FilterInterface` 排除；虚拟网卡偏好只影响同周期多候选
+/// 时的优先级，不决定接口能否参与统计。
 fn is_valid_interface(row: &MIB_IF_ROW2) -> bool {
     if !SUPPORTED_IF_TYPES.contains(&row.Type) {
         return false;
@@ -439,8 +430,7 @@ fn is_valid_interface(row: &MIB_IF_ROW2) -> bool {
     // 底层接口的计数器；它们的类型与 MAC 往往和底层接口相同，不排除会让候选数被过滤层放大
     // （每个物理接口挂多个过滤层）。只排除 FilterInterface，不要求 HardwareInterface 或
     // ConnectorPresent：Hyper-V / WSL2 / Docker Desktop 下承载真实流量的 vEthernet 等虚拟
-    // 网口 HardwareInterface=false，要求硬件标志会让这些环境网速恒为 0。虚拟网口过滤交由
-    // 名字黑名单完成。
+    // 网口 HardwareInterface=false，要求硬件标志会让这些环境网速恒为 0。
     if row.InterfaceAndOperStatusFlags._bitfield & FILTER_INTERFACE_FLAG != 0 {
         return false;
     }
@@ -448,9 +438,33 @@ fn is_valid_interface(row: &MIB_IF_ROW2) -> bool {
     true
 }
 
-/// 名字启发式：只作**偏好**，不单独决定生死。
-/// 候选全灭时由 [`fill_candidates`] 的零候选救回忽略本表，故宽带子串（`tap`/`ppp`/`vpn` 等）
+/// 固定宽字符字段（`MIB_IF_ROW2.Alias` / `Description`，`[u16; 257]`）转 Rust 字符串：
+/// 取首个 NUL 之前的码元，非合法 UTF-16 以替换字符兜底（仅用于名字偏好匹配）。
+fn wide_field_to_string(field: &[u16]) -> String {
+    let len = field.iter().position(|&c| c == 0).unwrap_or(field.len());
+    String::from_utf16_lossy(&field[..len])
+}
+
+/// 虚拟网卡偏好判据：原生字段为主、名字启发式为辅，只作**偏好**不单独决定生死。
+///
+/// - `HardwareInterface=false`：vEthernet / TAP / VPN / Wi-Fi Direct 等非硬件接口优先度
+///   低于硬件接口；但绝不作为排除条件（Hyper-V/WSL2/Docker 仅剩虚拟网口时由零候选救回放行）。
+/// - 名字关键字：保留既有虚拟设备名偏好，兜住自报 `HardwareInterface=true` 的虚拟适配器；
+///   名称取自 `MIB_IF_ROW2` 自带的 `Alias`/`Description`，不再调用 `GetAdaptersAddresses`。
+///
+/// 候选全灭时由 [`fill_candidates`] 的零候选救回忽略本偏好，故宽带子串（`tap`/`ppp`/`vpn` 等）
 /// 即便误伤，也不会再让用户永久看到 0 B/s。
+fn is_virtual_preferred_out(row: &MIB_IF_ROW2) -> bool {
+    if row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE_FLAG == 0 {
+        return true;
+    }
+    let alias = wide_field_to_string(&row.Alias);
+    let desc = wide_field_to_string(&row.Description);
+    is_virtual_friendly_name(&alias) || is_virtual_friendly_name(&desc)
+}
+
+/// 名字启发式：只作**偏好**，不单独决定生死。
+/// 候选全灭时由 [`fill_candidates`] 的零候选救回忽略本偏好。
 fn is_virtual_friendly_name(name: &str) -> bool {
     let name_lower = name.to_ascii_lowercase();
     name_lower.contains("virtual")
@@ -466,115 +480,6 @@ fn is_virtual_friendly_name(name: &str) -> bool {
         || name_lower.contains("ppp")
         || name_lower.contains("kvm")
         || name_lower.contains("xen")
-}
-
-/// # Safety
-///
-/// 调用者必须保证 `ptr` 指向有效的、以 NUL 结尾的 UTF-16 宽字符序列，
-/// 且在本函数返回前该内存保持有效且不可变。
-unsafe fn read_wide_string(ptr: *mut u16) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    let mut len = 0;
-    // SAFETY: 按函数契约在 NUL 终止的缓冲区边界内扫描。
-    unsafe {
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-    }
-}
-
-fn build_virtual_blacklist() -> Option<HashSet<u64>> {
-    let mut buf_size: u32 = 0;
-    // SAFETY: 首次调用传 None 缓冲区，仅让系统回填所需字节数到 buf_size。
-    let ret = unsafe {
-        GetAdaptersAddresses(
-            0,
-            GET_ADAPTERS_ADDRESSES_FLAGS(0),
-            None,
-            None,
-            &mut buf_size,
-        )
-    };
-    if ret != ERROR_BUFFER_OVERFLOW.0 {
-        return None;
-    }
-
-    // 以 u64 分配保证结构体对齐。
-    let mut buf: Vec<u64> = vec![0u64; (buf_size as usize).div_ceil(8)];
-    let adapter_ptr = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
-
-    // SAFETY: adapter_ptr 指向大小为 buf_size 字节的 u64 对齐缓冲区，调用期间独占。
-    let ret = unsafe {
-        GetAdaptersAddresses(
-            0,
-            GET_ADAPTERS_ADDRESSES_FLAGS(0),
-            None,
-            Some(adapter_ptr),
-            &mut buf_size,
-        )
-    };
-    if ret != 0 {
-        return None;
-    }
-
-    let mut blacklist = HashSet::new();
-    let mut current = adapter_ptr;
-    while !current.is_null() {
-        // SAFETY: 链表节点完整驻留在 buf 生命周期内，期间 buf 不可变且无重分配。
-        let adapter = unsafe { &*current };
-
-        // SAFETY: FriendlyName/Description 由 API 成功填充，为 NUL 结尾宽字符串，
-        // 在 buf 生命周期内有效，满足 read_wide_string 契约。
-        let friendly = unsafe { read_wide_string(adapter.FriendlyName.0) };
-        let desc = unsafe { read_wide_string(adapter.Description.0) };
-
-        if is_virtual_friendly_name(&friendly) || is_virtual_friendly_name(&desc) {
-            // SAFETY: 成功返回的节点中 Luid 联合体已完全初始化，此处只读其拷贝。
-            let luid_val = unsafe { adapter.Luid.Value };
-            blacklist.insert(luid_val);
-        }
-
-        current = adapter.Next;
-    }
-
-    Some(blacklist)
-}
-
-/// 在 UI 线程上读取黑名单；过期时先就地重建缓存。判定与重建合并进单一可变借用锁域，避免
-/// 「条件内临时借用 + 块内 borrow_mut」依赖借用 drop 时序——等价重构会变成运行时双重借用，
-/// 在 `panic = "abort"` 下直接中止进程。闭包执行期间禁止再次调用本函数。
-fn with_virtual_blacklist<R>(f: impl FnOnce(&HashSet<u64>) -> R) -> R {
-    VIRTUAL_BLACKLIST.with(|cell| {
-        let now = Instant::now();
-        let mut cache = cell.borrow_mut();
-        if blacklist_needs_refresh(&cache, now) {
-            rebuild_virtual_blacklist(&mut cache, now, build_virtual_blacklist);
-        }
-
-        let (blacklist, _) = &*cache;
-        f(blacklist)
-    })
-}
-
-fn blacklist_needs_refresh(cache: &(HashSet<u64>, Option<Instant>), now: Instant) -> bool {
-    let (_, last_refresh) = cache;
-    last_refresh
-        .is_none_or(|t| now.saturating_duration_since(t).as_secs() >= BLACKLIST_REFRESH_SECS)
-}
-
-/// 重建黑名单缓存：成功覆盖表；失败保留旧表并刷新时间戳，沿用旧表一个缓存周期。
-fn rebuild_virtual_blacklist(
-    cache: &mut (HashSet<u64>, Option<Instant>),
-    now: Instant,
-    rebuild: impl FnOnce() -> Option<HashSet<u64>>,
-) {
-    match rebuild() {
-        Some(set) => *cache = (set, Some(now)),
-        None => cache.1 = Some(now),
-    }
 }
 
 #[cfg(test)]
@@ -747,67 +652,39 @@ mod tests {
     }
 
     #[test]
-    fn test_blacklist_needs_refresh_when_empty_or_stale() {
-        let now = Instant::now();
+    fn test_virtual_preference_uses_hardware_flag_and_mib_names() {
+        let mut hw = candidate_row(1, IF_TYPE_IEEE80211, true);
+        hw.InterfaceAndOperStatusFlags._bitfield = HARDWARE_INTERFACE_FLAG;
+        set_wide_field(&mut hw.Alias, "WLAN");
+        set_wide_field(&mut hw.Description, "Intel(R) Wi-Fi 6E AX211 160MHz");
+        assert!(!is_virtual_preferred_out(&hw), "真实硬件网卡不应被偏好排除");
 
-        assert!(blacklist_needs_refresh(&(HashSet::new(), None), now));
-        // 「刷新时间戳就是 now」不算陈旧。这一侧断言刻意放在下面的提前 return 之前，
-        // 否则开机不足 30 秒时整条用例只跑了一半就结束。
-        assert!(!blacklist_needs_refresh(&(HashSet::new(), Some(now)), now));
-        // Instant 只可加不可回推：它以 QPC 为原点（自系统启动计数），开机不足
-        // BLACKLIST_REFRESH_SECS 秒时 `now - Duration` 会 panic（release 是
-        // panic=abort，直接终结进程）。此时构造不出「陈旧时间戳」，跳过这一侧。
-        let Some(stale) = now.checked_sub(std::time::Duration::from_secs(BLACKLIST_REFRESH_SECS))
-        else {
-            return;
-        };
-        assert!(blacklist_needs_refresh(&(HashSet::new(), Some(stale)), now));
-    }
+        // HardwareInterface=false 的虚拟网口：名字再普通也降为偏好，但仍可参与统计（零候选救回）。
+        let mut veth = candidate_row(2, IF_TYPE_ETHERNET_CSMACD, true);
+        set_wide_field(&mut veth.Alias, "vEthernet (Default Switch)");
+        set_wide_field(&mut veth.Description, "Hyper-V Virtual Ethernet Adapter");
+        assert!(is_virtual_preferred_out(&veth));
+        assert!(
+            is_valid_interface(&veth),
+            "非过滤层虚拟网口必须保留候选资格"
+        );
 
-    #[test]
-    fn test_blacklist_refresh_success_replaces_cache() {
-        let old_time = Instant::now();
-        let mut cache = (HashSet::from([1]), Some(old_time));
-        let now = old_time + std::time::Duration::from_secs(BLACKLIST_REFRESH_SECS + 1);
+        // 自报 HardwareInterface=true 但名字命中虚拟关键字的适配器：仍走偏好（兼容旧黑名单）。
+        let mut named = candidate_row(3, IF_TYPE_ETHERNET_CSMACD, true);
+        named.InterfaceAndOperStatusFlags._bitfield = HARDWARE_INTERFACE_FLAG;
+        set_wide_field(&mut named.Alias, "VPN Client Adapter");
+        assert!(is_virtual_preferred_out(&named));
 
-        rebuild_virtual_blacklist(&mut cache, now, || Some(HashSet::from([2])));
-
-        let (list, refreshed_at) = &cache;
-        assert_eq!(list, &HashSet::from([2]));
-        assert!(refreshed_at.is_some_and(|t| t >= old_time));
-        assert!(!blacklist_needs_refresh(&cache, now));
-    }
-
-    #[test]
-    fn test_blacklist_refresh_failure_keeps_old_list_and_resets_timer() {
-        let old_time = Instant::now();
-        let mut cache = (HashSet::from([7]), Some(old_time));
-        let now = old_time + std::time::Duration::from_secs(BLACKLIST_REFRESH_SECS + 1);
-
-        let mut rebuild_calls = 0;
-        rebuild_virtual_blacklist(&mut cache, now, || {
-            rebuild_calls += 1;
-            None
-        });
-
-        assert_eq!(rebuild_calls, 1);
-        let (list, refreshed_at) = &cache;
-        assert_eq!(list, &HashSet::from([7]));
-        assert_eq!(*refreshed_at, Some(now));
-        assert!(!blacklist_needs_refresh(&cache, now));
-    }
-
-    #[test]
-    fn test_blacklist_refresh_failure_without_old_list_stores_empty_list() {
-        let now = Instant::now();
-        let mut cache = (HashSet::new(), None);
-
-        rebuild_virtual_blacklist(&mut cache, now, || None);
-
-        let (list, refreshed_at) = &cache;
-        assert!(list.is_empty());
-        assert_eq!(*refreshed_at, Some(now));
-        assert!(!blacklist_needs_refresh(&cache, now));
+        // 名字启发式本身不误伤普通硬件网卡（去掉 HardwareInterface 因素单独看名字）。
+        let mut plain = candidate_row(4, IF_TYPE_ETHERNET_CSMACD, true);
+        set_wide_field(&mut plain.Alias, "以太网");
+        set_wide_field(&mut plain.Description, "Realtek PCIe GbE Family Controller");
+        assert!(!is_virtual_friendly_name(&wide_field_to_string(
+            &plain.Alias
+        )));
+        assert!(!is_virtual_friendly_name(&wide_field_to_string(
+            &plain.Description
+        )));
     }
 
     // ===== 候选筛选与零候选救回 =====
@@ -826,6 +703,14 @@ mod tests {
             InOctets: 1_000,
             OutOctets: 2_000,
             ..Default::default()
+        }
+    }
+
+    /// 写入固定宽字符字段：清空后拷入 UTF-16，余位保持 NUL（与 API 填充形态一致）。
+    fn set_wide_field(field: &mut [u16; 257], text: &str) {
+        field.fill(0);
+        for (slot, unit) in field.iter_mut().zip(text.encode_utf16()) {
+            *slot = unit;
         }
     }
 
@@ -913,21 +798,25 @@ mod tests {
     fn test_build_cache_entries_excludes_filter_layers_and_records_blacklist() {
         let mut filter = candidate_row(1, IF_TYPE_IEEE80211, true);
         filter.InterfaceAndOperStatusFlags._bitfield = FILTER_INTERFACE_FLAG;
-        let real = candidate_row(2, IF_TYPE_IEEE80211, true);
-        let blacklisted = candidate_row(3, IF_TYPE_ETHERNET_CSMACD, true);
-        let down = candidate_row(4, IF_TYPE_ETHERNET_CSMACD, false);
-        let rows = [filter, real, blacklisted, down];
+        let mut real = candidate_row(2, IF_TYPE_IEEE80211, true);
+        real.InterfaceAndOperStatusFlags._bitfield = HARDWARE_INTERFACE_FLAG;
+        set_wide_field(&mut real.Alias, "WLAN");
+        let mut virtual_row = candidate_row(3, IF_TYPE_ETHERNET_CSMACD, true);
+        set_wide_field(&mut virtual_row.Alias, "vEthernet (WSL)");
+        let mut down = candidate_row(4, IF_TYPE_ETHERNET_CSMACD, false);
+        down.InterfaceAndOperStatusFlags._bitfield = HARDWARE_INTERFACE_FLAG;
+        let rows = [filter, real, virtual_row, down];
 
-        let entries = build_cache_entries(&rows, |luid| luid == 3);
+        let entries = build_cache_entries(&rows);
 
         let luids: Vec<u64> = entries.iter().map(|e| e.luid).collect();
         assert_eq!(
             luids,
             vec![2, 3],
-            "过滤层与 Down 接口不入缓存，Up 的真实网卡保留"
+            "过滤层与 Down 接口不入缓存，Up 的网卡保留"
         );
-        assert!(!entries[0].blacklisted);
-        assert!(entries[1].blacklisted, "黑名单偏好位随条目缓存");
+        assert!(!entries[0].blacklisted, "硬件网卡不标记虚拟偏好");
+        assert!(entries[1].blacklisted, "非硬件虚拟网口标记虚拟偏好");
     }
 
     #[test]
