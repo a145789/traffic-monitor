@@ -28,7 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::collector::{collect_cpu, collect_memory, collect_network};
+use crate::collector::{
+    collect_cpu, collect_memory, collect_network, shutdown_network_notifications,
+};
 use crate::config::{
     LOWORD_MASK, MAIN_EXIT_POLL_INTERVAL_MS, MAIN_EXIT_WAIT_TIMEOUT_MS, RELAUNCHED_BY_UPDATE_ARG,
     TIMER_ID_AUTO_UPDATE, TIMER_ID_CPU_MEM, TIMER_ID_FULLSCREEN, TIMER_ID_INIT_TRIM,
@@ -491,6 +493,8 @@ fn main() {
     // 取当前注册句柄，重建路径已注销过的旧注册不会重复发；电源/显示器订阅同理。
     unregister_session_notification();
     unregister_power_notifications();
+    // 接口变更通知在消息循环内按需注册；退出时在 UI 线程配对取消（不得从回调内取消）。
+    shutdown_network_notifications();
 
     renderer::take_renderer();
 }
