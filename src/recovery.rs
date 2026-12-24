@@ -1,8 +1,5 @@
-//! 看门狗定时器上的恢复调度状态机：重建退避重试、恢复调度 tick 的武装与退避，以及一轮
-//! 恢复动作（DPI 事务、缺失定时器/托盘/通知的静默补做、陈旧挂起位自愈）。恢复日程表只落在
-//! [`run_recovery`]，重建编排只落在 `main.rs::rebuild_main_window`。
-//! **状态属主**：四个 `thread_local!` 事实只由 UI 线程访问；写方是 arm/disarm 两对函数，
-//! `main.rs` 只能经 [`rebuild_retry_idle`] 只读观测，不得在两处各持一份表示。
+//! 看门狗恢复调度：重建退避重试、恢复 tick 武装与退避、一轮恢复动作（[`run_recovery`]）。
+//! 下方四个 `thread_local!` 仅由 UI 线程访问，是本模块唯一状态属主。
 
 use std::sync::atomic::Ordering;
 
@@ -26,34 +23,19 @@ use crate::window::{
 };
 
 thread_local! {
-    /// 主窗口重建重试的当前间隔（毫秒）；0 表示不在重试序列中。
-    /// 仅 UI 线程（看门狗过程与重建路径）读写。
+    /// 重建重试当前间隔（ms），0=空闲；写：`arm/disarm_rebuild_retry`；读：`rebuild_retry_idle`（UI 线程）。
     static REBUILD_RETRY_INTERVAL_MS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// 恢复调度 tick 的当前间隔（毫秒），只喂 [`recovery_tick`] 的退避计算。
-    /// 武装判据在 `RECOVERY_ARM`，与本值无关：本值即便为 0，`recovery_tick` 的
-    /// `.max(TIMER_INTERVAL_RECOVERY)` 也会把它吸收成基础间隔。仅 UI 线程读写。
+    /// 恢复 tick 当前退避间隔（ms）；武装态由 `RECOVERY_ARM` 决定（UI 线程）。
     static RECOVERY_INTERVAL_MS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// 恢复调度 tick 的武装状态（三态，见 [`RecoveryArm`]）。唯一写方是
-    /// [`set_recovery_interval`] 与 [`disarm_recovery_timer`]，唯一读方是
-    /// [`ensure_recovery_timer`]。仅 UI 线程访问。
+    /// 恢复 tick 武装三态；写：`set_recovery_interval` / `disarm_recovery_timer`；读：`ensure_recovery_timer`（UI 线程）。
     static RECOVERY_ARM: std::cell::Cell<RecoveryArm> =
         const { std::cell::Cell::new(RecoveryArm::DisarmedUnlogged) };
-    /// 上一轮 DPI 事务的失败原因；`None` = 上一轮成功或无需提交。
-    ///
-    /// 唯一写方 [`report_dpi_failure`] 与 [`clear_dpi_failure`]，读方只有前者的去重比较。
-    /// 脏位期间探针每 1 s 重试一次，同一原因连续出现只记首条、原因变化才再记一条——
-    /// 否则持续失败会把现场日志刷成每秒一条，并让恢复调度的退避形同虚设。
-    /// 仅 UI 线程访问，故用 `RefCell` 而非锁。
+    /// 上次 DPI 事务失败原因（同因去重，避免脏位期间每秒刷日志）；写/读：`report/clear_dpi_failure`（UI 线程）。
     static LAST_DPI_FAILURE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// 把窗口回滚到渲染器当前的位图尺寸。
-///
-/// DPI 更新失败时渲染器维持旧尺寸，而窗口已按新 DPI 改过：不拉回同一尺寸，BitBlt 只覆盖
-/// 旧位图区域、边缘露出色键底色。
-/// 这是失败当时的**即时兜底**，与把窗口几何和位图一起推到新 DPI 的提交动作
-/// （[`recover_dpi`]）配对；两者都归本模块，避免「窗口 == 位图」不变量的出口分散。
+/// DPI 更新失败时的即时回滚：把窗口尺寸拉回当前位图尺寸，避免 BitBlt 露出色键底色。
 pub(crate) fn rollback_window_to_bitmap(hwnd: HWND) {
     crate::renderer::with_renderer(|r| {
         let (width, height) = r.bitmap_size();
@@ -61,18 +43,12 @@ pub(crate) fn rollback_window_to_bitmap(hwnd: HWND) {
     });
 }
 
-/// 主窗口重建重试序列是否空闲（间隔为 0）。
-///
-/// 重建编排据此判定「这是不是本失败序列的首次失败」——只有首次才提示用户，后续重试静默
-/// （否则退化成弹窗风暴）。判据必须在 [`arm_rebuild_retry`] **之前**读取：武装会改写间隔，
-/// 且提示框是模态的，先武装会让重试 tick 在框未关闭时重入重建。间隔状态唯一属主是本模块。
+/// 主窗口重建重试是否空闲。须在 [`arm_rebuild_retry`] 之前读取：仅首次失败提示，后续静默。
 pub(crate) fn rebuild_retry_idle() -> bool {
     REBUILD_RETRY_INTERVAL_MS.with(|c| c.get()) == 0
 }
 
-/// 主窗口重建失败后的退避重试：间隔从 `TIMER_INTERVAL_REBUILD_RETRY_MIN` 翻倍
-/// 至 `TIMER_INTERVAL_REBUILD_RETRY_MAX`，直到重建成功。
-/// `SetTimer` 复用同一 ID 会重设倒计时，因此连续失败无需先 `KillTimer`。
+/// 重建失败退避重试（min 翻倍至 max）；`SetTimer` 复用同 ID 直接重设倒计时。
 pub(crate) fn arm_rebuild_retry(watchdog: HWND) {
     let next = match REBUILD_RETRY_INTERVAL_MS.with(|c| c.get()) {
         0 => TIMER_INTERVAL_REBUILD_RETRY_MIN,
@@ -96,9 +72,7 @@ pub(crate) fn disarm_rebuild_retry(watchdog: HWND) {
     }
 }
 
-/// 恢复调度 tick 的武装状态。
-/// 三态而不是「失败计数 + 布尔」：承重的事实只有「已武装 / 未武装但这条失败序列还没记过
-/// 日志 / 未武装且已记过首条」这三档，计数值本身没有任何读者。
+/// 恢复 tick 三态：区分「已武装 / 未武装未记首条失败 / 未武装已记首条失败」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecoveryArm {
     Armed,
@@ -106,9 +80,7 @@ enum RecoveryArm {
     DisarmedLogged,
 }
 
-/// 一次武装尝试之后的武装状态，以及是否该记本失败序列的首条日志。
-/// 首条日志纪律钉在「上一状态是否已记过」上：`Armed` 与 `DisarmedUnlogged` 都算没记过，
-/// `DisarmedLogged` 才是已记过。纯函数是为了能在无窗口环境下钉住这条纪律。
+/// 计算武装尝试后的新状态，以及是否应记录本失败序列首条日志。
 fn arm_attempt_outcome(previous: RecoveryArm, armed: bool) -> (RecoveryArm, bool) {
     if armed {
         return (RecoveryArm::Armed, false);
@@ -119,12 +91,8 @@ fn arm_attempt_outcome(previous: RecoveryArm, armed: bool) -> (RecoveryArm, bool
     )
 }
 
-/// 在看门狗上武装/重置恢复调度 tick（恢复调度器唯一的定时器入口）。
-///
-/// 看门狗**永不参与挂起、永不重建**，因此这个 tick 在任何状态下都存在——解决了「唯一自愈
-/// tick 会被 `timer_plan` 挂起分支一起杀掉」的死结，且不需要放宽挂起态的监测定时器集合。
-/// `SetTimer` 复用同一 ID 会重设倒计时，连续失败无需先 `KillTimer`。创建失败**不能**只留痕：
-/// 没有 WM_TIMER 就再没机会调用本函数，故只登记失败状态，重试交给 [`ensure_recovery_timer`]。
+/// 在看门狗上武装/重置恢复 tick（看门狗不挂起、不重建，是唯一常驻自愈入口）。
+/// 创建失败仅登记状态，由 [`ensure_recovery_timer`] 在其他周期入口补武装。
 fn set_recovery_interval(watchdog: HWND, interval: u32) {
     RECOVERY_INTERVAL_MS.with(|c| c.set(interval));
     // SAFETY: watchdog 是看门狗窗口句柄，与调用方同属 UI 线程；不使用回调函数。
@@ -141,12 +109,7 @@ pub(crate) fn arm_recovery_timer(watchdog: HWND) {
     set_recovery_interval(watchdog, TIMER_INTERVAL_RECOVERY);
 }
 
-/// 恢复调度的自愈武装（幂等）：未武装时才重试一次。
-/// 恢复路径的存续不能取决于启动期那一次 `SetTimer` 是否成功（失败后没有任何 WM_TIMER 能
-/// 再调用 [`set_recovery_interval`]），因此把「重新武装」挂到仍然存在的周期入口上：主窗口
-/// 监测 tick、看门狗重建重试 tick，以及状态切换（覆盖「进入挂起」这一临界点）。
-/// **已武装时必须直接返回**：`SetTimer` 复用同一 ID 会重设倒计时，每个 tick 都武装一次会让
-/// 恢复周期永远到不了。唯一补不上的情形是 `SetTimer` 本身持续失败（属 API 级故障）。
+/// 幂等补武装恢复 tick；已武装时立即返回，否则 `SetTimer` 重设倒计时会饿死周期。
 pub(crate) fn ensure_recovery_timer() {
     if RECOVERY_ARM.with(|c| c.get()) == RecoveryArm::Armed {
         return;
@@ -156,7 +119,7 @@ pub(crate) fn ensure_recovery_timer() {
     }
 }
 
-/// 退出在即：撤销恢复调度 tick，并标记为已武装以免退出序列被处理前被周期 tick 重新武装。
+/// 退出前撤销恢复 tick，置 `Armed` 防止退出队列处理前被周期入口重新武装。
 pub(crate) fn disarm_recovery_timer(watchdog: HWND) {
     RECOVERY_ARM.with(|c| c.set(RecoveryArm::Armed));
     // SAFETY: watchdog 是看门狗窗口句柄，与调用方同属 UI 线程；KillTimer 对不存在的
@@ -166,9 +129,7 @@ pub(crate) fn disarm_recovery_timer(watchdog: HWND) {
     }
 }
 
-/// 恢复调度 tick 的入口：跑一轮恢复动作，并按结果决定下个周期的间隔。
-/// 全部成功即回到基础间隔；出现失败则翻倍至上限——恢复动作幂等，周期只为最终收敛服务，
-/// 失败时拉长间隔避免在持续故障下反复空转。
+/// 恢复 tick 入口：全成功回到基础间隔，任一失败翻倍至上限。
 pub(crate) fn recovery_tick(watchdog: HWND) {
     let all_ok = run_recovery();
     let next = if all_ok {
@@ -183,11 +144,8 @@ pub(crate) fn recovery_tick(watchdog: HWND) {
     set_recovery_interval(watchdog, next);
 }
 
-/// 一轮恢复动作，全部通过 `live_main_hwnd()` 取当前主窗口：DPI 收敛（探针 + 事务）→
-/// 补建缺失定时器 → 补做缺失的托盘/会话通知 → 按各原因真值源清陈旧挂起位。
-/// 返回本轮是否全部成功（决定下个周期是否退避）。重建间隙（无主窗口）视为「无事可做」
-/// 而不是失败：主窗口重建自有 `arm_rebuild_retry` 的独立退避，让恢复 tick 一起退避只会
-/// 拖慢重建成功后的首轮自愈。
+/// 一轮恢复动作：DPI 收敛 → 补建缺失定时器 → 补做托盘/会话通知 → 挂起位自愈/补电源订阅。
+/// 重建间隙（无主窗口）返回 true，避免拖慢重建成功后的首轮恢复。
 fn run_recovery() -> bool {
     let Some(hwnd) = live_main_hwnd() else {
         return true;
@@ -212,18 +170,14 @@ fn run_recovery() -> bool {
         // TTL 清位等价于本进程承认「可能漏掉了一次点亮通知」：先撤销再重新订阅。
         rearm_display_notify(hwnd);
     } else {
-        // 订阅句柄是「是否已注册」的真值源：缺失就静默补，绝不等下一次同源事件（那正需要这条
-        // 订阅才可能到达）。本项失败**不**计入退避：补注册要尽快恢复，不能让退避把下个周期
-        // 推到 10 分钟后。
+        // 电源订阅缺失尽快补注册，失败不计入退避（避免推迟到上限间隔）。
         ensure_power_notifications(hwnd);
     }
 
     all_ok
 }
 
-/// 补做「一次性注册」能力（托盘图标、会话通知）的结果；逐项报告。
-/// 两项失败互不蕴含：合并成一个 `bool` 后，恢复表里删掉任一项都会被另一项的失败掩盖，
-/// 测试就钉不住表里到底有哪几项。`all_ok` 才是 `run_recovery` 用的退避判据。
+/// 逐项报告一次性注册能力补做结果（便于测试独立断言两项，不互相掩盖）。
 #[derive(Debug)]
 struct CapabilityRearm {
     tray: bool,
@@ -236,12 +190,7 @@ impl CapabilityRearm {
     }
 }
 
-/// 补做缺失的托盘图标与会话通知（恢复调度器每个周期调用一次）。
-/// 判据与 [`ensure_power_notifications`] 同构：**真值源为空 ⇔ 该项不在**——托盘看
-/// `tray::ensure_tray_icon`，会话通知看 `power::SESSION_NOTIFY_HWND`。两项都只做一次注册
-/// 尝试，注册前先判空，因此不会出现「两次注册、一次注销」。
-/// 本项失败计入 `run_recovery` 的退避：与缺失定时器同属「注册失败后留在缺失集合里」的
-/// 一次性动作，语义一致。
+/// 静默补做缺失的托盘图标与会话通知（先判空真值源再注册，失败计入退避）。
 fn rearm_tray_and_session_capabilities(hwnd: HWND) -> CapabilityRearm {
     CapabilityRearm {
         tray: ensure_tray_icon(hwnd),
@@ -260,12 +209,8 @@ fn clear_dpi_failure() {
     clear_failure(&LAST_DPI_FAILURE);
 }
 
-/// DPI 收敛入口：把渲染资源与窗口几何一起推到当前有效 DPI。
-/// DPI 事务的**唯一入口**，两个触发源共用：`WM_DPICHANGED` / `WM_SETTINGCHANGE`（顶层窗口
-/// 期与广播接收者）与周期 tick 的 DPI 探针。后者是嵌入后的主路径：主窗口 `SetParent` 进
-/// 任务栏后是 explorer 的跨进程子窗口，OS 只把 `WM_DPICHANGED` 投给顶层窗口。
-/// 返回 `true` 表示已推到当前有效 DPI 并整幅重绘；`false` 表示有效 DPI 未变（空操作）或
-/// 事务失败——区分二者读 `DPI_DIRTY`：失败时它保持置位，由下个周期继续重试。
+/// DPI 事务唯一入口（广播转发与周期探针共用；嵌入后靠周期探针为主路径）。
+/// 返回 true=已提交并重绘；false=未变或失败（用 `DPI_DIRTY` 区分）。
 pub(crate) fn sync_dpi(hwnd: HWND) -> bool {
     if DPI_DIRTY.load(Ordering::Acquire) {
         return recover_dpi(hwnd);
@@ -279,12 +224,10 @@ pub(crate) fn sync_dpi(hwnd: HWND) -> bool {
     recover_dpi(hwnd)
 }
 
-/// DPI 恢复事务（四步顺序不可拆）：
-/// ① 位图/字体落后于有效 DPI 时重建（只换资源、不动窗口几何），已同步则跳过；
-/// ② 先无条件把窗口尺寸对齐到位图尺寸，再重跑嵌入序列提交位置与分层属性；
-/// ③ 失效位置缓存；④ 前三步全成功才清 `DPI_DIRTY` 并整幅重绘。
-/// 任一步失败保持脏位，由下个周期重试。第 2 步不能省也不能挪到失败分支：嵌入失败会
-/// 清 `EMBEDDED`，使 `rollback_window_to_bitmap` 的回滚门拒绝动作；后者只剩启动/重建路径的兜底。
+/// DPI 恢复事务（四步不可拆）：
+/// ① 位图/字体落后时重建；② 无条件对齐窗口尺寸到位图后再嵌入提交几何；
+/// ③ 失效位置缓存；④ 全成功才清 `DPI_DIRTY` 并整幅重绘。
+/// 任一步失败保持脏位供下轮重试；第 2 步不可挪到失败分支（嵌入失败会清 `EMBEDDED` 挡住回滚门）。
 pub(crate) fn recover_dpi(hwnd: HWND) -> bool {
     // 已同步时跳过重建；`None`（渲染器未初始化）与 `Some(false)` 都走重建路径，
     // 后者会由 `with_renderer` 的空转把结果如实报成失败。
@@ -380,10 +323,7 @@ mod tests {
         crate::tray::remove_tray_icon();
         crate::power::unregister_session_notification();
 
-        // 两项缺失时恢复动作必须真的去补做一次，而不是看一眼真值源就返回：无效句柄上
-        // 两项都必然失败（`NIM_ADD` 拒绝无效窗口，`WTSRegisterSessionNotification`
-        // 对无效窗口返回 E_INVALIDARG），失败必须逐项反映到返回值里——删掉恢复表里的
-        // 托盘那一项，`rearmed.tray` 断言即变红。
+        // 无效句柄下两项注册必败，逐项断言避免恢复表遗漏被掩盖。
         let bogus = HWND(0x0BAD_F00D as *mut _);
         let rearmed = rearm_tray_and_session_capabilities(bogus);
         assert!(

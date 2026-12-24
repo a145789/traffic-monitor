@@ -1,9 +1,5 @@
-//! 系统暂停/恢复、全屏检测与主题变更检测。负责定时器启停（休眠/锁屏/显示器关闭时
-//! 暂停）以省电；电源广播（WM_POWERBROADCAST）与锁屏（WM_WTSSESSION_CHANGE）在此处理。
-//! 挂起位没有「统一超时」：三个原因的证据强度不同（`SYSTEM` 可自证、`SESSION`
-//! 有文档化只读探针、`MONITOR` 只能按保守超长 TTL），自愈判定见
-//! [`heal_stale_suspend`]；承接 tick 是看门狗上的恢复调度器（挂起态下监测定时器
-//! 集合全空，它是唯一仍存在的周期入口）。
+//! 暂停/恢复、全屏与主题变更检测及定时器计划。
+//! 挂起位自愈按原因强度分治（见 [`heal_stale_suspend`]）：`SYSTEM` 自证、`SESSION` 查探针、`MONITOR` 保守超长 TTL。
 
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
@@ -40,12 +36,9 @@ use crate::util::{diag, log_event, trim_working_set};
 use crate::window::get_taskbar_hwnd;
 
 thread_local! {
-    /// `SUSPEND_REASON_MONITOR` 的置位时刻。**只服务 MONITOR 的 TTL**：
-    /// `SYSTEM` / `SESSION` 两条路径不读也不写它。
-    /// 唯一写方是 [`suspend_system`] 的 MONITOR 分支，唯一清方是 [`resume_system`] 的
-    /// MONITOR 分支，读者只有 [`monitor_suspended_secs`]；全部在 UI 消息循环线程上，用 `Cell`。
-    /// 不变量：本值为 `Some` ⇒ 该位**当时置位**，故该位未置位时本值必为 `None`——
-    /// [`resume_system`] 的假恢复早退据此不必清它。
+    /// `SUSPEND_REASON_MONITOR` 首次置位时刻（仅服务 MONITOR TTL，UI 线程读写）。
+    /// 写：`suspend_system` 首次置位时记时，`resume_system` 清位；读：`monitor_suspended_secs`。
+    /// 不变量：为 `Some` ⇒ 位当时已置位。
     static SUSPEND_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -67,10 +60,7 @@ pub fn suspend_system(hwnd: HWND, reason: u32) {
     if reason == SUSPEND_REASON_MONITOR && previous & SUSPEND_REASON_MONITOR == 0 {
         SUSPEND_SINCE.with(|c| c.set(Some(Instant::now())));
     }
-    // `MONITOR_FULLSCREEN` 的第二个写点（唯一另一个是 `on_fullscreen_edge`）：进入挂起必须
-    // 清掉它。挂起态下监测定时器集合全空，位若留真，恢复后的 `timer_plan` 会停在「仅全屏
-    // 检测」分支，把网络与 CPU/内存采样一起挡掉。刻意不走 `on_fullscreen_edge`：那条路径
-    // 会带出强制重绘与一次基线重置，而本函数紧接着还会 `resync_monitoring_timers`。
+    // 进入挂起须清全屏位，防止恢复后 timer_plan 卡在「仅全屏检测」分支。
     MONITOR_FULLSCREEN.store(false, Ordering::Release);
     resync_monitoring_timers(hwnd);
     if previous == 0 {
@@ -96,30 +86,18 @@ pub fn resume_system(hwnd: HWND, reason: u32) {
     force_repaint(hwnd);
 }
 
-/// 是否构成"从暂停态回到运行态"的边沿。
-///
-/// 基线重建必须挂在边沿上而非每次 `resume` 调用上：交错 suspend(SYSTEM)+suspend(SESSION)
-/// 后逐个 resume，只有清掉最后一个原因位的那次才真正恢复采集；运行态时的重复 `resume`
-/// 不得重建，否则基线被反复清空、恢复后长期显示零速。
+/// 仅构成真实 paused→running 边沿时重建差分基线（防止多原因中途 resume 清空基线）。
 fn should_rebuild_baseline(was_suspended: bool, reasons: &SuspendReasons) -> bool {
     was_suspended && !reasons.is_suspended()
 }
 
-/// 本次 `resume(reason)` 之后是否该付恢复副作用：位本来置位才算真实恢复边沿。
-/// 「位没置位也会走到 `resume_system`」的通路都在本文件内：两个显示器电源订阅可能对同一次点亮
-/// 各投一次；显示状态非 0（含变暗）一律按点亮处理；`PBT_APMRESUMEAUTOMATIC` 可能没有前驱；解锁
-/// 消息可能没有对应的锁屏。假恢复若照跑副作用，会白付一次定时器「先杀后建」并把健康定时器的
-/// 倒计时归零、清掉零速退避计数。
-/// 并列的另一道门 [`should_rebuild_baseline`] 看「清掉后是否还有别的原因位」；本函数看「本次原因位原本在不在」，两者不可互相替代。
+/// 仅当本次原因位原本已置位才执行恢复副作用，避免重复/无前驱通知重置定时器与退避计数。
+/// 与 [`should_rebuild_baseline`] 正交，互不可替代。
 fn should_apply_resume_side_effects(previous: u32, reason: u32) -> bool {
     previous & reason != 0
 }
 
-/// 显示器开关的两个电源设置订阅点：`GUID_MONITOR_POWER_ON`（legacy）与
-/// `GUID_CONSOLE_DISPLAY_STATE`（文档化替代，也是 Modern Standby 息屏的唯一省电信号
-/// 来源——S0 下 `PBT_APMSUSPEND` 根本不发）。
-/// 两个都订阅、两个都处理：哪个真的投递由机器与电源模型决定，任一投递即可置/清
-/// `SUSPEND_REASON_MONITOR`；重复事件被位集幂等吸收，不构成恢复边沿。
+/// 匹配两个显示器电源设置 GUID（legacy + Modern Standby 控制台显示状态；重复事件由位集幂等吸收）。
 fn is_display_power_setting(setting: &windows::core::GUID) -> bool {
     *setting == GUID_MONITOR_POWER_ON || *setting == GUID_CONSOLE_DISPLAY_STATE
 }
@@ -175,9 +153,7 @@ fn session_unlocked_confirmed(probe: Option<bool>) -> bool {
     probe == Some(true)
 }
 
-/// `SUSPEND_REASON_MONITOR` 已置位的秒数。
-/// 位在而起点缺失理论上不可达（置位与记时同处）；真出现时以本刻为起点并返回 0，让该位
-/// 在一个完整 TTL 之后才可能被清——保守方向是「晚清」而不是「永不清理」。
+/// 返回 `SUSPEND_REASON_MONITOR` 已置位秒数；若起点意外缺失则从此刻补记并返回 0（保守晚清）。
 fn monitor_suspended_secs() -> u64 {
     SUSPEND_SINCE.with(|c| match c.get() {
         Some(start) => start.elapsed().as_secs(),
@@ -188,12 +164,8 @@ fn monitor_suspended_secs() -> u64 {
     })
 }
 
-/// 会话锁状态探针：读 `WTSSessionInfoEx` 的 `SessionFlags`。
-///
-/// 返回 `None` 表示探针不可用（查询失败、缓冲过小、`Level` 不为 1），调用方据此保持位
-/// 不变——锁屏期间误清位会把省电语义反向破坏掉。
-/// 语义边界：本探针报的是**会话锁状态**，不是连接状态；「快速用户切换」「RDP 断开但会话
-/// 保留」属未实测组合——若实测发现 RDP 断连时误报解锁，`SESSION` 必须退回按位 TTL。
+/// 查询会话锁状态探针（`WTSSessionInfoEx.SessionFlags`）；不可用返回 `None`（保持挂起位）。
+/// 语义边界：报的是锁状态而非连接状态（快速用户切换/RDP 断连保留会话未实测）。
 fn probe_session_unlocked() -> Option<bool> {
     let mut buffer = windows::core::PWSTR::null();
     let mut bytes = 0u32;
@@ -231,12 +203,9 @@ fn probe_session_unlocked() -> Option<bool> {
     unlocked
 }
 
-/// 挂起位自愈：按原因各自的真值源判断「已置位的位是否仍然真实」，只对判定为陈旧的原因调用
-/// 既有的 [`resume_system`]。
-/// 承接 tick 是看门狗上的恢复调度器（挂起态下监测定时器集合全空，它是唯一仍存在的周期入口）。
-/// 三原因处理强度**刻意不同**：`SYSTEM` 自证、`SESSION` 探针、`MONITOR` 保守超长 TTL；不做统一
-/// 超时，那会把零成本的 `SYSTEM` 自证降级成猜测。
-/// 返回本轮是否按 TTL 清掉了 `SUSPEND_REASON_MONITOR` 位（调用方据此重注册显示器订阅）。
+/// 按原因真值源自愈陈旧挂起位（由恢复 tick 调用）：
+/// `SYSTEM` 自证（能跑定时器即已唤醒）、`SESSION` 查探针、`MONITOR` 按超长 TTL。
+/// 返回 true 表示本轮 TTL 清掉了 `MONITOR` 位（调用方须重武装显示器订阅）。
 pub fn heal_stale_suspend(hwnd: HWND) -> bool {
     let mut monitor_healed = false;
 
@@ -327,11 +296,7 @@ impl CoreTimer {
     }
 }
 
-/// 核心监测定时器的缺失集合（三个具名分量）。
-///
-/// 「哪些定时器应当存在」的唯一真值源仍是 [`timer_plan`] 推导出的计划集合；本类型只承载
-/// 「上一轮『先杀后建』同步里哪几个没建起来」这一瞬态事实，供恢复调度器补建。分量与
-/// [`timer_plan`] 的三个核心定时器一一对应，没有「未知定时器」这一档语义。
+/// 上一轮 `sync_monitoring_timers` 未能创建的核心定时器瞬态集合（与 `timer_plan` 三项对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MissingTimers {
     fullscreen: bool,
@@ -360,17 +325,11 @@ impl MissingTimers {
 }
 
 thread_local! {
-    /// 最近一轮 `sync_monitoring_timers` 未能创建的核心定时器集合。
-    ///
-    /// 唯一写方 [`register_missing_timers`]（同步失败与恢复补建后各写一次），唯一读方
-    /// [`retry_missing_timers`]。任何一轮同步都会整体覆盖它：同步成功即写空集，不会累积
-    /// 历史失败。仅 UI 线程访问，故用 `Cell` 而非原子。
+    /// 最近一轮同步未建起的核心定时器集合；写：`register_missing_timers`（每次整体覆盖）；读：`retry_missing_timers`（UI 线程）。
     static MISSING_TIMERS: Cell<MissingTimers> = const { Cell::new(MissingTimers::EMPTY) };
 }
 
-/// 登记缺失集合；写空集表示「上一轮同步已全部就位」。
-/// 只在集合**变化**时留 release 日志：恢复调度每个周期都会重写同一个集合，持续单点
-/// 失败不得把日志刷成噪声（周期重试必须静默）。
+/// 覆盖缺失集合；仅在集合变化且非空时记日志（防止周期重试刷屏）。
 fn register_missing_timers(missing: MissingTimers) {
     MISSING_TIMERS.with(|c| {
         let previous = c.get();
@@ -381,12 +340,7 @@ fn register_missing_timers(missing: MissingTimers) {
     });
 }
 
-/// 状态切换后的定时器同步：失败即登记缺失集合，由看门狗上的恢复调度器补建。
-///
-/// 状态切换的全部调用点都必须走这里——直接调 [`sync_monitoring_timers`] 会把「需要重试」
-/// 这一信息丢在半路。返回值给出本次缺失集合，启动尾段据此判定核心定时器是否都建起来了。
-/// 顺带确保恢复调度 tick 处于武装状态：这里是「监测定时器集合可能变全空」的临界点，
-/// 过了这一步可能就没有别的周期入口来补武装了。
+/// 状态切换后的定时器同步入口：顺带补武装恢复 tick，执行同步并登记缺失集合。
 pub fn resync_monitoring_timers(hwnd: HWND) -> MissingTimers {
     crate::recovery::ensure_recovery_timer();
     let missing = sync_monitoring_timers(hwnd);
@@ -394,11 +348,7 @@ pub fn resync_monitoring_timers(hwnd: HWND) -> MissingTimers {
     missing
 }
 
-/// 纯判定：把「当前计划要求的定时器」与「缺失集合」映射为补建清单
-/// `(定时器, interval)`。
-/// 两个条件必须同时满足：计划要求存在 **且** 在缺失集合里。计划不要求的缺失项视为已
-/// 解决——计划是唯一真值源，例如失败之后状态已切到挂起/全屏，绝不能把监测定时器补回来。
-/// 清单为空 ⇒ 补建函数不调用任何 `set_coalescable_timer`。
+/// 仅补建「计划要求且当前缺失」的核心定时器（计划变更后不再要求的缺失项自动丢弃）。
 fn missing_timer_plan(plan: &TimerPlan, missing: MissingTimers) -> Vec<(CoreTimer, u32)> {
     let mut pending = Vec::new();
     if plan.fullscreen && missing.fullscreen {
@@ -415,11 +365,7 @@ fn missing_timer_plan(plan: &TimerPlan, missing: MissingTimers) -> Vec<(CoreTime
     pending
 }
 
-/// 恢复调度器的一步：只为缺失的定时器调用 `set_coalescable_timer`。
-/// **绝不调用 `KillTimer`**：完整重同步会执行「先杀后建」，把健康的网络/CPU 定时器倒计时
-/// 一并重置；若某个定时器持续单点失败，反复重同步会一直重置健康定时器的倒计时，把采样
-/// 饿死（这正是本函数存在的理由）。
-/// 返回是否已全部补齐；未补齐的部分留在登记处，由下个恢复周期按退避间隔重试。
+/// 仅补建缺失定时器，严禁 `KillTimer`（避免单点失败时反复重置健康定时器饿死采样）。
 pub fn retry_missing_timers(hwnd: HWND) -> bool {
     let registered = MISSING_TIMERS.with(|c| c.get());
     if registered.is_empty() {
@@ -437,12 +383,7 @@ pub fn retry_missing_timers(hwnd: HWND) -> bool {
     still_missing.is_empty()
 }
 
-/// 依据暂停原因、全屏状态和网络退避状态，将所有周期任务定时器收敛到唯一正确集合。
-///
-/// 返回**核心监测定时器**（全屏检测/网络/CPU 内存）中未能创建的集合；空集表示全部就位。
-/// 辅助定时器（自动更新）为 best-effort，失败被刻意忽略——它不影响监测主功能，也不进
-/// 缺失集合（有自己的周期轮询兜底）。本函数保持「先杀后建」，是「定时器集合永远收敛到
-/// 唯一正确集合」的实现；失败后的重试由 [`retry_missing_timers`] 只增不删地补建。
+/// 按当前状态「先杀后建」收敛全部定时器；返回缺失的核心定时器集合（自动更新为 best-effort）。
 pub fn sync_monitoring_timers(hwnd: HWND) -> MissingTimers {
     let plan = current_timer_plan();
 
@@ -503,10 +444,7 @@ fn set_coalescable_timer(hwnd: HWND, timer_id: usize, interval: u32) -> bool {
     }
 }
 
-/// 全屏状态跃迁后的统一收尾，两个判定分支共用。边沿未变直接返回；离开全屏
-/// （was=true → now=false）时重建差分基线：停采期间基线已陈旧，不重建会把累计流量/CPU
-/// 摊成恢复瞬间的虚假速率（只动基线，不动退避与定时器计划集合）；随后同步监测定时器，
-/// 离开时强制重绘（挂起期间分层窗口表面可能被系统丢弃，须整幅自愈）。
+/// 全屏状态边沿收尾：离开全屏时重建差分基线并强制整幅重绘（同步定时器不动退避）。
 fn on_fullscreen_edge(hwnd: HWND, was: bool, now: bool) {
     if was == now {
         return;
@@ -559,9 +497,7 @@ pub fn check_fullscreen(hwnd: HWND) {
             let hmon_tb = unsafe { MonitorFromWindow(h_taskbar, MONITOR_DEFAULTTONEAREST) };
             hmon_fg == hmon_tb
         }
-        // 任务栏暂不存在（Explorer 重启竞态）：拿不到比对基准，谈不上"不同屏"。若按 false
-        // 处理会误判成"未全屏"并恢复监测定时器，把上次状态直接丢掉；这里保持上次状态
-        // 直接返回，交给下一次 tick 在任务栏就绪后重新判定。
+        // 任务栏暂不存在（Explorer 重启竞态）：保留上次全屏状态，等下轮重判。
         None => return,
     };
 
@@ -571,11 +507,8 @@ pub fn check_fullscreen(hwnd: HWND) {
 }
 
 /// # Safety
-///
-/// 调用者必须保证 `lparam` 指向一个有效的、以 NUL 结尾的 UTF-16 宽字符序列；
-/// 由 `WM_SETTINGCHANGE` 消息传入时 OS 保证此条件成立。
-/// 判定必须是**精确相等**：更长的 `ImmersiveColorSetFoo`、仅同前缀的 `ImmersiveColor`
-/// 都不得判为主题变更，禁止改成前缀或定长切片匹配。
+/// `lparam` 须指向有效的 NUL 结尾 UTF-16 序列（`WM_SETTINGCHANGE` 时 OS 保证）或 null。
+/// 须精确相等，禁止改为前缀匹配。
 pub unsafe fn is_immersive_color_set(lparam: LPARAM) -> bool {
     let ptr = lparam.0 as *const u16;
     if ptr.is_null() {
@@ -666,10 +599,7 @@ mod tests {
 
     #[test]
     fn auto_update_poll_interval_must_be_far_below_cooldown() {
-        // sync_monitoring_timers 每次状态切换（息屏/锁屏/全屏/网络事件）都会销毁重建
-        // 全部定时器并使倒计时归零。若轮询周期≈自动检查冷却时长，事件频繁的机器上
-        // 检查会被无限推迟；因此周期必须显著小于冷却，让 NEXT_CHECK_TIME 冷却门
-        // 成为唯一权威。此处以 1/10 冷却为上界钉死该关系。
+        // 轮询间隔须远小于冷却时长（以上界 1/10 钉死），避免状态切换重建定时器导致无限推迟。
         assert!(u64::from(TIMER_INTERVAL_AUTO_UPDATE) <= AUTO_CHECK_COOLDOWN_SECS * 1000 / 10);
     }
 

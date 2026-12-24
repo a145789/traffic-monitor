@@ -1,18 +1,9 @@
 #!/usr/bin/env bun
 /**
- * preflight.ts — DSH RFC 闭环（dsh-rfc-loop）开工前预检。
- *
- * 只读：不写工作区、不改任何 ref、不跑 cargo。唯一的写动作是在系统临时目录里
- * 建/删自己的抓取文件（见 git() 的注释）。
- *
- * 用法：
- *   bun .agents/skills/dsh-rfc-loop/preflight.ts
- *   bun .agents/skills/dsh-rfc-loop/preflight.ts --repo D:\path\to\repo
- *
- * 输出为可解析的 KEY=VALUE 行；`PREFLIGHT: OK` / `PREFLIGHT: STOP` 是唯一判据。
- * 退出码：0 = OK（可以派写手）；2 = STOP（原样交给用户，不要自行修复）。
- *
- * 维护约定：新增检查项时保持只读；硬失败进 STOPS，软风险进 WARNS。
+ * preflight.ts — dsh-rfc-loop 只读预检（仅在系统 tmpdir 创建/删除输出捕获文件）。
+ * 用法：bun .agents/skills/dsh-rfc-loop/preflight.ts [--repo <path>]
+ * 退出码：0 = PREFLIGHT: OK；2 = PREFLIGHT: STOP（原样交用户，勿自行修复）。
+ * 硬失败进 STOPS，软风险进 WARNS。
  */
 import {
   closeSync,
@@ -43,12 +34,7 @@ const repoRoot = resolve(
 const normalize = (p: string) => resolve(p).replace(/[\\/]+$/, "").toLowerCase();
 
 /**
- * 跑一条 git 命令并取回它的输出。
- *
- * 为什么不是 stdout: "pipe"：本脚本运行在 DSH 的受限文件沙箱下，该沙箱明确
- * 禁止子进程通过管道捕获输出（Node/Bun 的默认 stdio: 'pipe' 会 EPERM）。
- * 因此这里把子进程的 stdout/stderr 重定向到临时文件再读回——文件重定向不走管道，
- * 在受限与不受限环境下都成立。抓取文件只落在系统临时目录，用完即删。
+ * 通过临时文件重定向捕获 git 输出：DSH 受限沙箱禁用管道（`stdio: 'pipe'` 会 EPERM）。
  */
 let gitSeq = 0;
 function git(args: string[]): { code: number; out: string } {

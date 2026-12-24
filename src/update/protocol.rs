@@ -1,16 +1,7 @@
-//! 子进程协议：stdout 单行动作扫描、EXIT_MAIN 转发、收尾复位判定、父身份绑定与 R1/R2 判定。
-//! stdout 单行协议：`DONE` = 子进程处理完毕；`EXIT_MAIN` = 用户确认安装，必须在移交安装交接
-//! **之前**发出——主进程看门狗处理后退出并释放 exe 映像句柄，子进程等单实例互斥量消失后才把
-//! 交接移交给临时副本（不退出安装器就无法覆写主程序；安装器内 taskkill 仅作兜底）；`BUSY` =
-//! 另一处更新子进程已持有互斥量，本次未执行检查——「有效动作」但**不是**成功完成，父侧据此
-//! 不推进正常冷却。
-
-//! 父身份绑定（[`ParentProbe`]）：父进程 spawn 时传 `--parent-pid <n> --parent-start <FILETIME>`，
-//! 子进程用 `OpenProcess` + `GetProcessTimes` 复核创建时刻后持有句柄，之后所有存活检查都走该
-//! 句柄的 `WaitForSingleObject`——只传 PID 在 PID 被复用时会误判「父还在」。
-//! R1/R2 动作规则（[`UpdateContext`]）：R1 = 父已消失且用户尚未确认安装 ⇒ 静默放弃（不下载、
-//! 不弹框、不启动安装器、不输出协议行）；R2 = 用户已点「是」⇒ 无论父是否还在都继续交接，但
-//! 此时父仍在而 `EXIT_MAIN` 写失败按硬错误处理，不得启动安装器。
+//! 更新子进程协议、父身份绑定（[`ParentProbe`]）与 R1/R2 判定（[`UpdateContext`]）：
+//! - stdout 单行：`DONE`（继续运行）、`EXIT_MAIN`（移交安装前发出，触发主进程退出让出 exe）、`BUSY`（互斥量占用，非成功完成）。
+//! - 父身份：`--parent-pid` + `--parent-start`（FILETIME），防 PID 复用误判。
+//! - R1：父已消失且未确认安装 ⇒ 静默放弃（无协议行）；R2：用户已点「是」⇒ 继续交接（父仍在而 `EXIT_MAIN` 写失败为硬错误）。
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
@@ -51,11 +42,8 @@ pub(super) struct SubprocessOutcome {
     pub(super) exit_forwarded: bool,
 }
 
-/// 主进程调用：re-exec 自身 `--check-update` 子进程，逐行解析其 stdout 协议。
-/// winhttp/bcrypt 与更新确认、网页打开、安装器启动都在子进程执行；主进程只解析
-/// `DONE/EXIT_MAIN`。读到 `EXIT_MAIN` 立即转发给看门狗，由它直接执行退出语义而不等子进程退出
-/// ——此时安装器尚未启动，主进程必须先行退出释放 exe 映像。
-/// 用 `spawn()` + 手动按行读取而非 `output()`，避免后者为并发读取 stderr 创建 2MB 栈预留线程。
+/// 父进程调用：spawn `--check-update` 子进程，边读 stdout 边转发 `EXIT_MAIN` 至看门狗。
+/// 手动按行读避免 `Command::output()` 为 stderr 另建 2MB 栈线程。
 pub(super) fn run_check_subprocess(is_manual: bool) -> SubprocessOutcome {
     let failed = || SubprocessOutcome {
         is_error: true,
@@ -116,11 +104,7 @@ pub(super) fn run_check_subprocess(is_manual: bool) -> SubprocessOutcome {
     outcome
 }
 
-/// 父侧：把自身身份写进子进程命令行。
-///
-/// 取不到自身创建时刻就两参数都不传：子进程必须能复核「打开的是不是同一个进程」，只传 PID
-/// 反而会让它把复用号段的陌生进程判成「父还在」。参数缺失时子进程退化为「无父可查」。
-/// `pub(super)`：安装交接副本的 spawn 同样要绑定协调者身份——副本要等协调者退出后才移交。
+/// 将当前进程 PID 与创建时刻写入命令行；取不到创建时刻则两参数都不传（子进程退化为无父可查）。
 pub(super) fn bind_parent_identity(command: &mut std::process::Command) {
     // SAFETY: GetCurrentProcess 只返回本进程的伪句柄，不失败、也不需要关闭。
     let this = unsafe { GetCurrentProcess() };
@@ -135,12 +119,7 @@ pub(super) fn bind_parent_identity(command: &mut std::process::Command) {
         .arg(start.to_string());
 }
 
-/// 逐行扫描子进程 stdout 协议，返回 [`SubprocessOutcome`]。
-/// `is_error` 在扫描边界折叠「读失败或未读到任何有效动作行」；调用方在 `child.wait()` 后再并入
-/// 退出码。不变量：读到 `EXIT_MAIN` 即转发且仅转发一次，转发发生在扫描期间、早于
-/// `child.wait()`，调用方无补发路径；转发返回值独立于「是否读到」上报，使「消息没送出去」
-/// 不再被当成「主进程即将退出」。未知行只被跳过，绝不中断读取：新旧版本混跑时旧父进程会读到
-/// 不认识的 `BUSY`。
+/// 逐行扫描 stdout 协议：`EXIT_MAIN` 仅转发一次（早于 `child.wait()`），未知行跳过以兼容混跑版本。
 fn scan_subprocess_protocol(
     reader: &mut impl BufRead,
     mut on_exit_main: impl FnMut() -> bool,
@@ -192,19 +171,14 @@ fn parse_update_action(stdout: &[u8]) -> Option<UpdateAction> {
     }
 }
 
-/// 向父进程输出一行协议。返回值即「这行是否真的进了管道」：`EXIT_MAIN` 的写入结果参与 R2 的
-/// 分支判断（父仍在而写不通是硬错误），因此不得用 `let _ =` 静默丢弃。
-/// `pub(crate)`：`--check-update` 分支要用它输出 `BUSY`，故经 `update` 模块再导出。
+/// 向父进程写一行协议并 flush；`EXIT_MAIN` 依赖返回值判别写失败，不可吞掉。
 pub(crate) fn emit_protocol_line(line: &str) -> std::io::Result<()> {
     let mut stdout = std::io::stdout();
     stdout.write_all(format!("{line}\n").as_bytes())?;
     stdout.flush()
 }
 
-/// 通知看门狗执行「主进程退出并清理托盘」。单动作协议，消息无载荷。
-/// 投递目标是看门狗窗口——全生命周期不重建的顶层窗口——由它直接执行收尾语义，不再经主窗口
-/// 转发。返回是否成功投递：看门狗已消失时 `PostMessageW` 返回错误，调用方据此知道消息未入队，
-/// 而不是把「消息丢了」当成「主进程即将退出」。
+/// 向看门狗投递 `WM_USER_UPDATE_ACTION`；返回是否成功入队。
 fn post_update_action_to_watchdog() -> bool {
     let Some(hwnd) = crate::window::watchdog_hwnd() else {
         return false;
@@ -214,11 +188,7 @@ fn post_update_action_to_watchdog() -> bool {
     unsafe { PostMessageW(Some(hwnd), WM_USER_UPDATE_ACTION, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
-/// 子进程启动即申请跨进程更新互斥量：同一会话内只允许一个更新子进程。
-///
-/// `None` 有两种成因（同名互斥量已被持有 / 创建本身失败，后者记日志留痕），调用方都按
-/// 「已被占用」处理（输出 `BUSY` 并以 0 退出）。句柄须活到进程结束——它正是「本进程是唯一
-/// 更新者」的存活证明。
+/// 申请会话级更新互斥量；被占用或创建失败均返回 `None`（由调用方输出 `BUSY` 退出）。
 pub(crate) fn acquire_update_mutex() -> Option<crate::ffi_guard::MutexGuard> {
     // 创建失败也按「已被占用」收尾：无法确认独占时继续空跑一次完整检查（还可能弹框）
     // 比放弃本轮更糟，且错误冷却会在数分钟后重试。
@@ -240,12 +210,7 @@ fn process_creation_time(process: HANDLE) -> Option<u64> {
     Some(filetime_to_u64(creation))
 }
 
-/// 子进程侧的父进程存活探针：父身份 = 进程号 **+ 创建时刻**。
-/// 单点真值源：只有 [`ParentProbe::bind`] 能写状态，绑定后存活结论只由父进程句柄的等待结果
-/// 派生，不存在第二处可写位置。
-/// 必须复核创建时刻：长时间开机的机器上 PID 必然被复用，只按 PID `OpenProcess` 会打开到另一个
-/// 进程并把「父还在」判错；创建时刻（`FILETIME` 精确相等）是唯一能区分「同一个进程」与
-/// 「复用了号段的陌生进程」的依据。
+/// 父进程存活探针（PID + 创建时刻 `FILETIME`）；唯一构造入口为 [`ParentProbe::bind`]。
 pub(super) struct ParentProbe {
     state: ParentState,
 }
@@ -325,11 +290,7 @@ impl ParentProbe {
         }
     }
 
-    /// 父进程是否仍在运行。
-    ///
-    /// 只有 `WAIT_OBJECT_0`（进程已终止）才算消失：`WAIT_TIMEOUT` 与 `WAIT_FAILED`
-    /// 都归入「仍在」——误判「已消失」会让一次用户已发起的更新被静默放弃，
-    /// 误判「仍在」只是让本次检查白跑一趟。
+    /// 仅 `WAIT_OBJECT_0` 判为消失；其余情况保守视为仍在。
     pub(super) fn is_alive(&self) -> bool {
         match &self.state {
             ParentState::Unbound => true,
@@ -349,11 +310,7 @@ impl ParentProbe {
         matches!(self.state, ParentState::Bound(_))
     }
 
-    /// 等待父进程退出，返回是否**观察到**退出。
-    /// 安装交接副本专用：协调者退出是「exe 映像锁已释放」的客观事实，副本等到这一事实再移交
-    /// 安装器。`Unbound`（无身份可查）与 `Gone`（已退出）无需等待，恒返回 true；`Bound` 按句柄
-    /// 阻塞等待，超时返回 false，调用方按「未观察到」自行取舍（照常移交，由安装器侧兜底），绝不
-    /// 无限等——那会让交接卡死、组件缺席。
+    /// 阻塞等待父进程退出（交接副本专用）；`Unbound`/`Gone` 立即返回 true，超时返回 false。
     pub(super) fn wait_for_exit(&self, timeout_ms: u32) -> bool {
         match &self.state {
             ParentState::Unbound | ParentState::Gone => true,
@@ -377,11 +334,7 @@ impl Drop for ParentProbe {
     }
 }
 
-/// 子进程侧的 R1/R2 动作规则与唯一判定处。
-///
-/// 单点真值源：`user_confirmed` 只在用户于模态框点「是」时置位一次、此后不清除；
-/// 父进程是否仍在每次都向 [`ParentProbe`] 现取、不缓存——缓存会把「检查」与
-/// 「动作」之间的窗口重新拉大。
+/// R1/R2 判定上下文：`user_confirmed` 一经置位不清零，父存活状态每次现查不缓存。
 pub(super) struct UpdateContext {
     probe: ParentProbe,
     user_confirmed: bool,
@@ -422,12 +375,7 @@ pub(super) fn reset_update_progress_after_check(outcome: &SubprocessOutcome) {
     }
 }
 
-/// 本次检查结束后是否必须复位进行中标志。
-///
-/// 只有「读到 EXIT_MAIN」且「通知已入队」同时成立才免复位：此时看门狗随后会处理退出请求，
-/// 复位反而与退出竞态。其余情况（含「读到 EXIT_MAIN 但消息未入队」）都必须复位：
-/// 主进程仍在运行，不复位会让后续一切自动/手动检查被 `swap(true)` 永久挡掉，
-/// 直到用户重启进程。
+/// 仅当 `EXIT_MAIN` 已读到且成功投递看门狗时免复位（其余均须复位，防 `UPDATE_IN_PROGRESS` 永久占位）。
 fn should_reset_update_progress(exit_signalled: bool, exit_forwarded: bool) -> bool {
     !(exit_signalled && exit_forwarded)
 }
@@ -564,9 +512,7 @@ mod tests {
 
     #[test]
     fn test_reset_update_progress_clears_global_flag() {
-        // 唯一触碰全局标志的用例：cargo test 默认并行执行，多个用例读写同一全局
-        // 原子量会相互覆盖产生假红，故全局断言只保留这一处（其余覆盖由上面的
-        // 纯函数矩阵承担）。
+        // 唯一触碰全局 UPDATE_IN_PROGRESS 的用例（避免并行测试互相覆盖）。
         UPDATE_IN_PROGRESS.store(true, Ordering::Release);
         let outcome = SubprocessOutcome {
             is_error: false,
@@ -629,8 +575,7 @@ mod tests {
 
     #[test]
     fn test_named_mutex_reports_busy_then_releases() {
-        // 用测试专属名字：真实运行中的更新子进程（本机可能正在跑小组件）持有的是
-        // UPDATE_MUTEX_NAME，用同一个名字会让本用例偶发假红。
+        // 用测试专属名避免与本机运行中小组件的 UPDATE_MUTEX_NAME 冲突。
         let name = format!("TrafficMonitor_Mutex_Test_{}", std::process::id());
 
         // MutexGuard 释放计数的唯一并发构造点就是本用例（生产侧单例/更新锁无单测覆盖，

@@ -26,10 +26,7 @@ use crate::config::{
     DEBUG_LOG_MAX_BYTES, REG_PATH_APP, REG_VALUE_DEBUG_LOG,
 };
 
-/// 业务字符串 → NUL 结尾 UTF-16。Win32 API 的标准入口。
-///
-/// 只用于进程内已是合法 `str` 的业务文案；路径与外部原始数据请用 [`os_to_wide`]
-/// （无损，勿经 `to_string_lossy()` 中转）。
+/// `str` → NUL 结尾 UTF-16；路径与外部原始数据请改用 [`os_to_wide`]（无损）。
 pub fn to_wide(s: &str) -> Vec<u16> {
     let mut v = Vec::with_capacity(s.len() + 1);
     v.extend(s.encode_utf16());
@@ -37,10 +34,7 @@ pub fn to_wide(s: &str) -> Vec<u16> {
     v
 }
 
-/// 定长宽字符缓冲截断拷贝：`src`（含尾 NUL 的 `to_wide` 产出）截断装入 `dst`
-/// 并保证尾 NUL。托盘 `szTip` 与字体 `lfFaceName` 共用同一份实现。
-///
-/// 空 `dst` 直接返回；否则必写 `dst[len-1] = 0`，调用方无需再补 NUL。
+/// 将宽切片截断拷入定长 `dst` 并保证尾 NUL（空 `dst` 直接返回）。
 pub fn copy_wide_truncated(dst: &mut [u16], src: &[u16]) {
     if dst.is_empty() {
         return;
@@ -59,12 +53,7 @@ pub fn os_to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
     v
 }
 
-/// DPI 缩放：全项目唯一的 `base * dpi / 96` 舍入实现。
-///
-/// 窗口矩形（`window::calc_widget_rect`）与位图/字体尺寸（`renderer::update_dpi`）
-/// 必须共享同一舍入策略，否则任一处改动舍入即出现「窗口与位图差一像素」的错位。
-/// `Layout::new` 刻意不调用本函数：它从已舍入的实际宽度反推比例，经整数 DPI 中转
-/// 会因二次舍入差一像素，故保持宽度推导以逐像素不变。
+/// 全项目唯一的 `base * dpi / 96` 舍入实现（`renderer::Layout::measure` 从已舍入宽高反推比例，不经本函数）。
 pub fn dpi_scaled(base: i32, dpi: u32) -> i32 {
     ((base as f64) * (dpi as f64) / 96.0).round() as i32
 }
@@ -75,12 +64,7 @@ pub fn filetime_to_u64(ft: FILETIME) -> u64 {
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
 
-/// 把 `windows::core::Error` 携带的 `HRESULT` 折回裸 Win32 错误码。
-///
-/// `HRESULT_FROM_WIN32(code)` 的形状是 `0x8007_0000 | code`，只有高位是该前缀时才有
-/// 裸码可取；其余（如 `E_HANDLE`）返回 `None`。必须经它比较，不能拿 `HRESULT` 直接
-/// 比 `ERROR_*` 常量——两者不是同一个数值空间。
-/// 唯一用途：让 `Err` 自带的码成为唯一来源，调用点不再裸读 `GetLastError()`。
+/// 从 `HRESULT_FROM_WIN32`（`0x8007_xxxx`）还原裸 Win32 错误码；其余返回 `None`。
 pub fn win32_code_from_hresult(code: u32) -> Option<u32> {
     const FACILITY_WIN32_HRESULT_PREFIX: u32 = 0x8007_0000;
     (code & 0xFFFF_0000 == FACILITY_WIN32_HRESULT_PREFIX).then_some(code & 0xFFFF)
@@ -93,10 +77,7 @@ pub fn win32_error_code(err: &windows::core::Error) -> u32 {
     win32_code_from_hresult(hresult).unwrap_or(hresult)
 }
 
-/// 读当前进程令牌的提权标志（`TOKEN_ELEVATION`）：`Some(true)` 表示已提权（high IL）。
-///
-/// 取不到时返回 `None`，与「确定未提权」严格分开：调用方（`main::de_elevate_self`）
-/// 对「未知」必须走保守侧（维持现状），不能当成「未提权」而跳过自检。
+/// 读当前进程令牌提权标志；查询失败返回 `None`（调用方须保守处理，勿等同 `Some(false)`）。
 pub fn current_process_is_elevated() -> Option<bool> {
     // SAFETY: GetCurrentProcess 返回当前进程伪句柄，不需关闭；token 句柄成功取得后
     // 在本函数内关闭一次。
@@ -111,10 +92,7 @@ pub fn current_process_is_elevated() -> Option<bool> {
     }
 }
 
-/// 读任意窗口所属进程的提权标志；窗口无效、进程已退出或无权打开时返回 `None`。
-///
-/// 只请求 `PROCESS_QUERY_LIMITED_INFORMATION` + `TOKEN_QUERY`：提权进程查询 medium IL
-/// 的 explorer 只需这两项权限，不依赖调试特权。
+/// 读窗口所属进程提权标志（仅申请 `PROCESS_QUERY_LIMITED_INFORMATION` + `TOKEN_QUERY`）。
 pub fn window_process_is_elevated(hwnd: HWND) -> Option<bool> {
     let mut pid = 0u32;
     // SAFETY: 只写本地 u32；hwnd 为调用方持有的窗口句柄，本 API 仅做查询，
@@ -163,12 +141,8 @@ fn token_is_elevated(token: HANDLE) -> Option<bool> {
     Some(info.TokenIsElevated != 0)
 }
 
-/// 创建并独占一个命名互斥量；同名已存在（另一进程持有）或创建失败都返回 `None`。
-///
-/// 全项目唯一的 `CreateMutexW` 调用点，收口这条 API 非直觉的判重协议：命中「同名已存在」时返回
-/// 的是 `Ok`，`ERROR_ALREADY_EXISTS` 由紧接其后读取的 last-error 带外输出，**不在** `Err` 分支
-/// 上——判定必须紧贴创建调用，中间不得插入覆盖 last-error 的 Win32 调用。
-/// 两种失败成因返回值相同，语义差异由 `on_create_error` 在调用点表达；`name` 参数化让测试用专属名字。
+/// 全项目唯一 `CreateMutexW` 入口：命中已存在时 API 返回 `Ok` 且带外 `GetLastError == ERROR_ALREADY_EXISTS`。
+/// 已存在或创建失败均返回 `None`（创建失败回调 `on_create_error`）。
 pub fn acquire_exclusive_mutex(
     name: &str,
     on_create_error: impl FnOnce(windows::core::Error),
@@ -197,11 +171,7 @@ pub fn acquire_exclusive_mutex(
     Some(crate::ffi_guard::MutexGuard(handle))
 }
 
-/// 单例互斥量当前是否存在：组件实例是否在跑的唯一探针。
-///
-/// 任何错误（含 ACCESS_DENIED）都归「不存在」。两处调用方都只需要这个方向的近似——
-/// 判错的最坏后果只是多一次注定按重复实例静默退出的进程创建；反过来把错误当成
-/// 「存在」，会让该补拉起的不补（组件真消失）、该让位的不让位（两个实例并存）。
+/// 单例互斥量是否存在；任何错误（含 `ACCESS_DENIED`）均保守视为不存在。
 pub fn main_instance_exists() -> bool {
     let name = to_wide(crate::config::MUTEX_NAME);
     // SAFETY: name 以 NUL 结尾；句柄仅用于存在性探测，成功取得时立即关闭。
@@ -218,12 +188,7 @@ pub fn main_instance_exists() -> bool {
     }
 }
 
-/// 轮询等待组件实例接管单例（同名单例互斥量出现），超时返回 false。
-///
-/// 超时参数由调用方给——两处判错的代价不对称，故意不统一：自去提权等 explorer 中转
-/// 的替代实例，等不到就继续以提权身份运行（不影响用户），可以等满 5 秒；更新子进程
-/// 在安装器收场后判「组件是不是已经在跑」，等不到只是多拉起一个注定静默退出的进程，
-/// 故取更短上限，不让用户干等。
+/// 轮询等待单例互斥量出现；超时参数由调用方按判错代价传入。
 pub fn wait_main_instance_appear(timeout_ms: u64, poll_interval_ms: u64) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     loop {
@@ -343,11 +308,7 @@ pub fn show_info(msg: &str) {
     message_box(msg, MB_OK | MB_ICONINFORMATION);
 }
 
-/// 仅把当前进程的内存优先级调低：系统内存紧张时，OS 会优先回收本进程的
-/// 代码/堆/栈页（退回 Standby），而不是与其他进程争抢物理内存。
-///
-/// 与 EcoQoS（ProcessPowerThrottling）不同，此设置不影响 CPU 调度与核心选择，常驻
-/// 主进程可安全使用；内存优先级会被本进程创建的子进程继承。设置失败不影响功能。
+/// 仅降内存优先级（不影响 CPU 调度，常驻主进程可用；子进程会继承）。
 pub fn set_low_memory_priority() {
     // SAFETY: MEMORY_PRIORITY_INFORMATION 为 Win32 API 要求的固定布局，
     // 指针只在同步调用期间有效；当前进程伪句柄无需关闭。
@@ -364,11 +325,7 @@ pub fn set_low_memory_priority() {
     }
 }
 
-/// 将进程标记为低优先级后台工作（显式 EcoQoS + 低内存优先级）。
-///
-/// 仅用于 `--check-update` 短生命周期子进程：主进程是任务栏常显窗口，显式 EcoQoS
-/// 会把它钉进效率核并拖慢 1s 采样与 GDI 绘制。子进程内存优先级继承自父进程，
-/// EcoQoS 则必须显式设置。设置失败不影响功能。
+/// 标记为后台低优先级（EcoQoS + 低内存优先级）；仅用于 `--check-update` / `--update-install` 子进程。
 pub fn configure_background_process() {
     // SAFETY: PROCESS_POWER_THROTTLING_STATE 为 Win32 API 要求的固定布局，
     // 指针只在同步调用期间有效；当前进程伪句柄无需关闭。
@@ -389,12 +346,7 @@ pub fn configure_background_process() {
     set_low_memory_priority();
 }
 
-/// 静默失败点的诊断埋点。
-///
-/// 仅用于今天完全静默的 `let _ =` 失败路径（托盘、定时器、嵌入、投递）：debug 构建经
-/// `OutputDebugStringW` 输出，release 构建宏体空展开、零成本。不替代错误处理，不引入
-/// tracing/log 依赖（GUI 子系统进程无控制台）。埋点纪律：只加在「失败后无任何感知
-/// 通道」的调用点。
+/// 开发期静默失败诊断埋点（debug 走 `OutputDebugStringW`，release 空展开）。
 #[cfg(debug_assertions)]
 macro_rules! diag {
     ($($arg:tt)*) => {{
@@ -419,12 +371,8 @@ macro_rules! diag {
 
 pub(crate) use diag;
 
-/// release 现场诊断日志开关的进程内缓存。
-///
-/// 唯一真值源是注册表 `REG_PATH_APP\EnableDebugLog`（DWORD）；本原子量是启动时快照，
-/// `refresh_debug_log_flag` 在主进程与更新子进程入口各加载一次。写失败达阈值时复位为
-/// false，使后续调用在 `log_event!` 门即返回；注册表值不动（瞬时故障不应抹掉用户设置），
-/// 重启后按注册表重载。读/写均为 Relaxed：单进程内开关轮询，无跨线程握手语义。
+/// release 日志开关快照（真值源为注册表 `REG_PATH_APP\EnableDebugLog`）；写失败达阈值后仅置 false（不改注册表）。
+/// 写：`refresh_debug_log_flag` / `write_debug_log`；读：`log_event!`（`Relaxed`）。
 static DEBUG_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 /// 连续写失败计数；成功一次即清零。Relaxed（与开关同理）。
 static DEBUG_LOG_CONSEC_FAILURES: AtomicU32 = AtomicU32::new(0);
@@ -460,11 +408,7 @@ fn failures_should_disable(consec_failures: u32) -> bool {
     consec_failures >= DEBUG_LOG_DISABLE_AFTER_FAILURES
 }
 
-/// 失败序列去重：同一原因只记首条，原因变化或恢复后再失败才再记一条。
-///
-/// 周期重试路径（重嵌入、DPI 事务）每轮都会带着同一原因回来，逐轮记日志会把唯一的
-/// 现场通道刷成噪声。状态在返回前提交，调用方据返回值决定是否写日志——日志写入失败
-/// 不会反过来影响去重状态。
+/// 失败序列去重：同因连续出现只返回一次 true，原因变化或 `clear_failure` 后重置。
 pub fn report_failure_once(slot: &'static LocalKey<RefCell<Option<String>>>, reason: &str) -> bool {
     slot.with(|last| {
         let mut last = last.borrow_mut();
@@ -519,9 +463,7 @@ fn append_debug_log(path: &std::path::Path, line: &str) -> std::io::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // 先把整行格式化进 String，再单次 write_all 落盘：`writeln!` 会按格式串片段拆成
-    // 多次 WriteFile，与其它写者（UI 线程 / 更新工作线程 / 更新子进程）并发时可能
-    // 交错出半行。单次写在 append 语义下不会被另一方的单次写切碎。
+    // 单次 write_all 落盘，防止多写者（UI/更新线程/子进程）并发交错半行。
     let record = format!("[{now}] {line}\n");
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -589,8 +531,7 @@ pub fn reg_write_string(subkey: &str, value_name: &str, value: &str) -> bool {
 /// 后按 `Type::String` 原样写入，不经 `String` 中转。
 pub fn reg_write_string_os(subkey: &str, value_name: &str, value: &std::ffi::OsStr) -> bool {
     let wide = os_to_wide(value);
-    // SAFETY/内存布局：u16 LE 码元与 REG_SZ 字节流逐字节对应；`wide` 恒含尾
-    // NUL 从而非空，切片与 `wide` 同生死、不逃逸本函数。
+    // SAFETY: u16 LE 码元与 REG_SZ 字节布局逐字节对应；wide 非空含尾 NUL，切片不逃逸。
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
     CURRENT_USER
@@ -789,10 +730,7 @@ mod tests {
 
     #[test]
     fn test_current_process_elevation_is_queryable() {
-        // 只钉「本进程的令牌可被查询」这一事实，不钉具体取值：用例既可能在普通用户
-        // 也可能在提权 CI/终端里跑，把 Some(false) 写死会变成环境依赖的假红。
-        // 但必须是 Some：None 意味着 OpenProcessToken/GetTokenInformation 失败，
-        // 而 main::de_elevate_self 对 None 走保守分支，等于自去提权整条路径失效。
+        // 仅断言可查询性（不写死取值，避免提权环境假红）。
         assert!(
             current_process_is_elevated().is_some(),
             "必须能读到本进程令牌的提权状态"

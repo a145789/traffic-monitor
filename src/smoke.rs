@@ -1,27 +1,13 @@
-//! Windows 窗口过程与重建冒烟（opt-in，需真实 Explorer/任务栏）。
-//!
-//! 只覆盖能自动化的部分：建窗与嵌入、重建路径（含旧绑定的迁移断言）、
-//! 定时器收敛与挂起对称、DPI 事务提交与探针幂等。渲染像素比对、真实跨屏 DPI、
-//! 故障注入不做自动化。残留缺口（已如实记录）：电源句柄值域不透明，
-//! “注销先于 DestroyWindow 的顺序”只由代码评审覆盖，详见重建用例内注释。
-//!
-//! 运行（必须串行，全局状态跨用例共享）：
+//! Windows 窗口过程与重建冒烟（opt-in，需真实 Explorer/任务栏，全局状态共享须串行）：
 //! `cargo test --locked -- --ignored --test-threads=1`
 //!
-//! 预处理条件不满足（本机无 Explorer/任务栏）时显式 panic 并给出可操作信息，
-//! 不用提前 `return` 的假跳过（Rust 无原生 skip，`return` 仍记 passed）。
+//! 残留缺口：电源句柄值域不透明，“注销先于 DestroyWindow”仅由代码评审覆盖。
 //!
-//! 人工清单（发布前过一遍）：合盖睡眠→唤醒后网络数值 1–2 秒内、CPU/内存一个
-//! 5 秒周期内恢复更新；跨两个不同缩放比显示器的拖动；断开网络后手动检查更新的
-//! 失败提示；更新确认框点“是”后主程序退出、安装器正常启动；**装完后任务栏组件
-//! 显示的是新版本号**（升级真的生效，而不是旧版被重新拉起——v1.7.1→v1.7.2 的
-//! 回归现场，协调者副本移交修复的验收点）；安装器 UAC 取消后
-//! 主程序被重新拉起，且**安装未跑完时有可见提示**（措辞中性，只说未跑完与已尝试
-//! 拉起，不得出现「安装未完成/已恢复成功」这类断言）；更新装完后不手动启动，
-//! 组件自动回到任务栏，且任务管理器
-//! 「已提升」列为「否」（开 `EnableDebugLog` 时同一事实见 debug.log 的
-//! 「完整性自检」行）；安装中途用任务管理器结束 `TrafficMonitor-Setup-*.exe`
-//! 后，组件在数秒内自动回来。
+//! 发布前人工核对清单：
+//! - 睡眠→唤醒后网速 1–2s、CPU/内存 5s 内恢复更新；跨不同缩放比显示器拖动。
+//! - 断网手动检查更新提示失败；确认更新后主程序退出、安装器启动，装完显示新版本号。
+//! - UAC 取消或安装中途结束安装器后，组件数秒内恢复且有中性未跑完提示。
+//! - 自动拉起后任务管理器「已提升」列为「否」。
 
 use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -133,9 +119,7 @@ fn rebuild_rebinds_new_main_window() {
     // 重建内含嵌入，失败会弹框：先确认任务栏存在，让缺环境 loud 失败在断言处。
     require_taskbar();
     let old = super::current_main_hwnd().expect("fixture 应已登记主窗口");
-    // 与生产一致的旧绑定（main 启动尾段同顺序）：电源订阅 → 嵌入 → 托盘/定时器 → 会话通知。
-    // 没有这一步，重建内的 unregister_*/remove_tray_icon 对旧窗口全是空操作，
-    // 用例只能证明“新建成功”，不能证明“旧资源正确交接”。
+    // 与生产启动尾段同顺序建立旧绑定，确保断言验证的是资源迁移而非仅新建成功。
     crate::power::register_power_notifications(old);
     crate::window::embed_in_taskbar(old).expect("旧窗口嵌入失败：请确认 explorer.exe 正在运行");
     assert!(
@@ -170,9 +154,7 @@ fn rebuild_rebinds_new_main_window() {
     let new = super::current_main_hwnd().expect("重建后 CURRENT_MAIN_HWND 必须换成新句柄");
     assert_ne!(old.0, new.0, "重建必须换句柄，旧句柄不得复用");
     assert!(crate::window::is_embedded(), "重建后 EMBEDDED 必须为真");
-    // 迁移断言：值域是窗口句柄本身的状态必须精确落到新柄（残留旧柄即失败）；
-    // 电源句柄值域不透明（OS 会回收复用数值），只断言重建后在册——
-    // “注销先于 DestroyWindow 的顺序”仍由代码评审覆盖。
+    // 句柄值域为 HWND 的绑定断言迁移到新柄；不透明电源句柄只断言在册。
     assert_eq!(
         crate::power::session_notify_hwnd(),
         Some(new),
@@ -231,17 +213,10 @@ fn timers_converge_across_suspend_resume() {
 #[ignore]
 fn dpi_change_transaction_commits_window_and_bitmap() {
     let fx = Fixture::setup();
-    // 主窗口过程的 WM_DPICHANGED 走 `recovery::sync_dpi`：手工发消息不会改变真实
-    // DPI，但前置脏位让事务真的跑一遍（重建位图/字体 → 对齐尺寸 → 提交几何 → 清位）。
-    // 嵌入后收不到本消息这一事实无法在单进程内伪造，真实的缩放/跨屏行为见文件头
-    // 人工清单；周期探针的存在由末尾的幂等断言钉住。
+    // 先确认跨进程嵌入可行，再预置脏位触发完整 DPI 事务并验证窗口与位图尺寸一致及探针幂等。
     require_taskbar();
-    // DPI 事务第 2 步会重跑嵌入序列；先在本机确认嵌入可行，否则失败信息会错误地
-    // 指向「清位」断言，而真正原因是环境不允许跨进程 SetParent（如提权 shell）。
     crate::window::embed_in_taskbar(fx.main())
         .expect("嵌入任务栏失败：请确认 explorer.exe 正在运行");
-    // 前置脏位：模拟一次已失败的 DPI 更新。干净初值会让末尾断言空洞
-    // （成功分支根本不碰该位），预置是本用例承重的必要条件。
     crate::state::DPI_DIRTY.store(true, Ordering::Release);
     // SAFETY: fx.main 为本线程有效窗口；WM_DPICHANGED 分支忽略 wparam/lparam，
     // 不解引用任何指针；SendMessageW 同步投递、无悬垂。

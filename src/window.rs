@@ -21,41 +21,26 @@ use crate::util::{
 };
 
 static TASKBAR_HWND: AtomicHwnd = AtomicHwnd::new();
-/// 看门狗窗口句柄；`None` 表示尚未创建。
-///
-/// 看门狗是整条生命周期内唯一不重建的顶层窗口，因而是 `--quit`、更新交接消息与主题
-/// 广播的稳定落点（见 `crate::main`）。
+/// 隐藏顶层看门狗窗口句柄（生命周期内不重建，承接 `TaskbarCreated`、`--quit`、更新交接与主题广播）。
+/// 写：`create_watchdog_window`；读：`watchdog_hwnd`。
 static WATCHDOG_HWND: AtomicHwnd = AtomicHwnd::new();
-/// 当前主窗口是否已完成整条嵌入序列（含分层属性）。
-///
-/// 只有 `embed_in_taskbar` 全链成功才置位；发起任何一次嵌入前先清位，使
-/// `reembed_if_lost` 能在半嵌入（父窗口已换但样式/分层未生效，窗口不可见）时继续重试。
+/// 当前主窗口是否已完成完整嵌入序列（含分层属性）。
+/// 写：`create_main_window`/`embed_in_taskbar`（嵌入前先清位，全链成功才置真）；
+/// 读：`reembed_if_lost`/`update_taskbar_position`/`resize_embedded_window`/冒烟测试。
 static EMBEDDED: AtomicBool = AtomicBool::new(false);
 
-/// 只读观测 `EMBEDDED`（`#[cfg(test)]` 冒烟测试用，不暴露写入口）。
-///
-/// 写方：`create_main_window` 与 `embed_in_taskbar`；读方：`reembed_if_lost`、
-/// `update_taskbar_position`、`resize_embedded_window` 与冒烟测试。
-/// 收敛：任何嵌入失败都保持 false，由周期守卫静默重试到成功为止。
+/// 只读观测 `EMBEDDED`（冒烟测试用）。
 #[cfg(test)]
 pub(crate) fn is_embedded() -> bool {
     EMBEDDED.load(Ordering::Acquire)
 }
 
 thread_local! {
-    /// 上一次成功提交的**完整**目标矩形（含宽高）。只在 `SetWindowPos` 成功且尺寸当真
-    /// 生效时提交（见 `update_taskbar_position`）；`invalidate_last_rect` 无条件失效。
-    ///
-    /// 提到模块作用域而不是函数内局部：嵌入成功与 DPI 事务都需要主动失效它，否则
-    /// 「矩形 == 缓存」会让下个 tick 直接跳过定位，把未生效的几何记成已生效。
-    /// 仅 UI 线程访问，故用 `Cell` 而非原子。
+    /// 上次成功提交的完整目标矩形（含宽高）；`invalidate_last_rect` 主动失效。
+    /// 写：`update_taskbar_position`（仅 `SetWindowPos` 成功且未锁尺寸时）/ `invalidate_last_rect`（UI 线程）。
     static LAST_RECT: std::cell::Cell<Option<(i32, i32, i32, i32)>> = const { std::cell::Cell::new(None) };
 
-    /// 上次失败原因；`None` 表示上一轮没有失败（本就已嵌入，或刚重嵌入成功）。
-    ///
-    /// 唯一写方：`report_reembed_failure` 与 `clear_reembed_failure`；读方只有前者的
-    /// 去重比较。同一失败原因连续出现只记首条、原因变化才再记一条：失败重试由 2 秒定时器
-    /// 驱动，每轮一条会把现场日志刷成噪声并高频触发环形截断。仅 UI 线程，故用 `RefCell`。
+    /// 上次周期重嵌入失败原因（同因去重，避免 2s 定时器刷日志）；写/读：`report/clear_reembed_failure`（UI 线程）。
     static LAST_REEMBED_FAILURE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -145,11 +130,7 @@ pub fn register_watchdog_class() -> Result<(), String> {
     )
 }
 
-/// 创建隐藏的顶层看门狗窗口。
-///
-/// 主窗口 SetParent 进任务栏后成为跨进程子窗口，explorer 销毁任务栏时会将其级联销毁，
-/// 且 TaskbarCreated 广播只投递顶层窗口——主窗口自身永远收不到。看门狗永不嵌入、从不
-/// 显示（无 GDI 位图/DC），常驻开销可忽略。
+/// 隐藏顶层看门狗窗口：永不嵌入、无 GDI 资源，负责接收 `TaskbarCreated` 与跨重建消息。
 pub fn create_watchdog_window() -> Result<HWND, String> {
     const EMPTY_TITLE: [u16; 1] = [0];
     let hwnd = create_window(&WindowSpec {
@@ -191,22 +172,13 @@ pub fn invalidate_taskbar_cache() {
     TASKBAR_HWND.clear();
 }
 
-/// 任务栏是否为横向布局（宽度不小于高度，即屏幕底部的横条）。
-///
-/// 本判据是 `calc_widget_rect` 位置推导的**前置前提**：那套推导只对底部横向任务栏成立。
-/// 竖排任务栏的高度远大于宽度，算出的 x 退化、y 取整屏中点，窗口落在父客户区之外被裁掉；
-/// 而 `SetWindowPos` 对子窗口的负坐标**不会失败**，事后断言只查 `GetParent`——嵌入序列会
-/// 照常走完并置真 `EMBEDDED`，留下谎报为真的半嵌入状态。唯一生产消费者 `calc_widget_rect`。
+/// 仅支持底部横向任务栏：`calc_widget_rect` 推导对竖排任务栏无效，且负坐标 `SetWindowPos` 不会报错。
 fn is_horizontal_taskbar(rect: RECT) -> bool {
     rect.bottom - rect.top <= rect.right - rect.left
 }
 
-/// 组件应采用的有效 DPI。
-/// **优先取任务栏窗口的 DPI**：嵌入后主窗口是 explorer 任务栏的跨进程子窗口，而 Windows 的
-/// DPI 变化通知只投递给顶层窗口——主窗口收不到 `WM_DPICHANGED`，它自己的 `GetDpiForWindow`
-/// 也不保证随显示设置刷新。任务栏是顶层窗口，系统会直接更新其 DPI，组件的位图/字体/几何都应
-/// 当跟它走，否则会停在建窗时的版式（改完设置不生效，只能重启）。任务栏暂不可得时回退主窗口
-/// DPI，再回退 96-DPI 基准：宁可退到保守值由后续 tick 收敛。
+/// 有效 DPI 真值源：任务栏 DPI → 主窗口 DPI → 96 基准。
+/// 嵌入后主窗口是跨进程 child，收不到 `WM_DPICHANGED`，须跟随顶层任务栏窗口的 DPI。
 pub fn effective_dpi(hwnd: HWND) -> u32 {
     // SAFETY: 两个句柄都只用于纯查询 API；GetDpiForWindow 对任意窗口句柄安全返回
     // （取不到时返回 0），不解引用调用方内存。
@@ -225,10 +197,7 @@ fn pick_effective_dpi(taskbar_dpi: u32, window_dpi: u32) -> u32 {
     }
 }
 
-/// 计算小组件在任务栏上的目标矩形 (x, y, w, h)；仅 window.rs 内部消费。
-/// 竖排任务栏返回 `None`：横条面板没有合法放置位置，显式失败优于留下几何无效却标记已嵌入
-/// 的状态。`None` 走既有失败路径——首轮嵌入提示一次，其后由 `reembed_if_lost` 每 2 秒
-/// 静默重试，用户把任务栏移回底部后自行恢复。
+/// 计算组件相对任务栏客户区的 `(x, y, w, h)`；竖排任务栏返回 `None` 走失败重试路径。
 fn calc_widget_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     let h_taskbar = get_taskbar_hwnd()?;
     // SAFETY: "TrayNotifyWnd" 为系统托盘子窗口类名。
@@ -258,11 +227,7 @@ fn calc_widget_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     Some((display_x, display_y, display_width, display_height))
 }
 
-/// 设置窗口长指针样式并判别失败。
-///
-/// `SetWindowLongPtrW` 返回前值，0 既可能表示「前值就是 0」也可能表示失败：必须先
-/// `SetLastError(0)` 再调用，事后用 `GetLastError` 才能可靠区分。该 API 不以 `Result`
-/// 表达失败，本协议是唯一判别途径。
+/// 封装 `SetWindowLongPtrW` 错误判别协议：前值为 0 时须配合预先 `SetLastError(0)` 与事后 `GetLastError`。
 fn set_window_long_checked(
     hwnd: HWND,
     index: WINDOW_LONG_PTR_INDEX,
@@ -283,11 +248,7 @@ fn set_window_long_checked(
     Ok(())
 }
 
-/// 执行完整嵌入序列。成功即分层属性已就位、窗口可见。
-///
-/// 失败返回具体原因，**不弹框**：文案与是否提示由调用方决定——首轮嵌入需提示用户，而
-/// `reembed_if_lost` 的周期重试必须静默，否则会退化成模态弹窗风暴。任何一环失败都会
-/// 留下不可见或不可用的半嵌入窗口，故全程不置 `EMBEDDED`。
+/// 执行完整五步嵌入序列并以后置 `GetParent` 断言收尾；失败返回 Err（不弹框，由调用方决定），全程保持 `EMBEDDED = false`。
 pub fn embed_in_taskbar(hwnd: HWND) -> Result<(), String> {
     EMBEDDED.store(false, Ordering::Release);
 
@@ -296,17 +257,10 @@ pub fn embed_in_taskbar(hwnd: HWND) -> Result<(), String> {
 
     let h_taskbar = get_taskbar_hwnd().ok_or_else(|| "找不到 Shell_TrayWnd".to_string())?;
 
-    // SAFETY:
-    // 1. hwnd 与 h_taskbar 均为已通过有效性校验的窗口句柄；rect 由 calc_widget_rect 有效算出。
-    // 2. 五步顺序不可调换：SetParent → GWL_STYLE → 重新应用 WS_EX_LAYERED → SetWindowPos →
-    //    SetLayeredWindowAttributes；调换会导致分层透明失效或被任务栏图标遮挡。任一步失败
-    //    立即返回 Err，避免进入不可恢复的中间状态。
+    // SAFETY: hwnd/h_taskbar 已校验有效；五步顺序不可调换（SetParent → GWL_STYLE →
+    // WS_EX_LAYERED → SetWindowPos(SWP_FRAMECHANGED) → SetLayeredWindowAttributes）。
     unsafe {
-        // 已评估、采取现状：SetParent 的 HWND 返回值有歧义（NULL 既可能是「前值」也可能表示
-        // 失败，且 Win32 不保证失败时 set last error），故不加 GetLastError 判别分支——忽略
-        // Err 会让后续序列作用在未 reparent 的窗口上，比「Err 即失败、由守卫静默重试」更不
-        // 安全。父子关系由末尾的 GetParent 后置断言裁决；SetWindowLongPtrW 用的是另一套
-        // SetLastError 协议，见下方。
+        // SetParent 返回 NULL 存在歧义，父子关系由末尾 GetParent 后置断言裁决。
         SetParent(hwnd, Some(h_taskbar)).map_err(|e| format!("SetParent 嵌入任务栏失败: {e:?}"))?;
 
         set_window_long_checked(
@@ -335,34 +289,24 @@ pub fn embed_in_taskbar(hwnd: HWND) -> Result<(), String> {
         )
         .map_err(|e| format!("SetWindowPos 嵌入任务栏失败: {e:?}"))?;
 
-        // 末步决定分层窗口能否显示（WS_EX_LAYERED 窗口在成功调用本函数前不会显示），
-        // 故此处失败等同面板消失，必须让守卫重试而不是就此收手。
+        // WS_EX_LAYERED 在本调用成功前不可见，失败须返回 Err 供周期重试。
         SetLayeredWindowAttributes(hwnd, COLORREF(COLOR_KEY), 0, LWA_COLORKEY)
             .map_err(|e| format!("设置分层窗口属性失败: {e:?}"))?;
     }
 
-    // 后置断言：`SetParent` 返回值有歧义（见上方），唯一可信的判据是事后查询真实父子关系。
-    // 不成立则保持 `EMBEDDED` 为 false，交给 `reembed_if_lost` 的周期重试——绝不留下
-    // 「父窗口没换却记为已嵌入」的假活状态。
-    // SAFETY: hwnd 是刚走完五步序列的窗口句柄；GetParent 只查询父子关系，
-    // 对跨进程父窗口同样有效，不引用任何调用方内存。
+    // 后置断言：`SetParent` 返回值有歧义，须实查父子关系再置 `EMBEDDED`。
+    // SAFETY: GetParent 只查询父子关系，跨进程父窗口同样有效。
     if unsafe { GetParent(hwnd) }.ok() != Some(h_taskbar) {
         return Err("SetParent 后 GetParent 与任务栏不一致".to_string());
     }
 
-    // 几何已按当前 DPI 整体重算并提交：失效位置缓存，让下个 tick 重新比对而不是因
-    // 「矩形 == 缓存」跳过（多一次 SetWindowPos 属无害冗余）。
+    // 几何已重算提交，失效缓存令下个 tick 重新核对。
     invalidate_last_rect();
     EMBEDDED.store(true, Ordering::Release);
     Ok(())
 }
 
-/// 把窗口物理尺寸对齐到指定位图尺寸（**只改尺寸**：`SWP_NOMOVE`，位置与 Z 序不动）。
-///
-/// 与 [`resize_embedded_window`] 的区别是**不检查** `EMBEDDED`：本函数不应用任何任务栏
-/// 客户区坐标（位置由 `SWP_NOMOVE` 保持），只提交宽高，因此对半嵌入或未嵌入的窗口同样
-/// 安全。它要修的正是「位图已按新 DPI 换掉、窗口还是旧尺寸」这一错配——而嵌入门在那种
-/// 状态（`EMBEDDED` 已被清成 false）恰好会拒绝回滚，错配只能拖到下一次成功嵌入。
+/// 仅调整窗口物理宽高（`SWP_NOMOVE`），不检查 `EMBEDDED`（供 DPI 事务与回滚修复尺寸错配）。
 pub fn align_window_size_to(hwnd: HWND, width: i32, height: i32) {
     // SAFETY: hwnd 是当前主窗口；SWP_NOMOVE 保留现位置，SWP_FRAMECHANGED 让样式变更
     // 生效，SWP_NOZORDER 不动层级，均不涉及跨进程内存。
@@ -379,10 +323,7 @@ pub fn align_window_size_to(hwnd: HWND, width: i32, height: i32) {
     }
 }
 
-/// 把已嵌入窗口的物理尺寸重置为指定位图尺寸（DPI 资源重建失败的回滚入口）。
-///
-/// 只在已嵌入时生效：未嵌入的窗口几何归嵌入序列所有。跨屏后的合身位置与尺寸由恢复
-/// 调度器的 DPI 事务或下个成功周期自愈。保证 BitBlt 源与目标尺寸一致，避免露色键底色。
+/// 已嵌入时把窗口尺寸回滚到位图尺寸（DPI 重建失败兜底，防止露色键底色）。
 pub fn resize_embedded_window(hwnd: HWND, width: i32, height: i32) {
     if !EMBEDDED.load(Ordering::Acquire) {
         return;
@@ -390,16 +331,10 @@ pub fn resize_embedded_window(hwnd: HWND, width: i32, height: i32) {
     align_window_size_to(hwnd, width, height);
 }
 
-/// 嵌入自愈守卫，挂在常驻的全屏检测定时器上（每 2s）。
-///
-/// `TaskbarCreated` 每次任务栏创建只广播一次：重建那一刻嵌入失败后不会再有第二轮广播，
-/// 而没有末步 `SetLayeredWindowAttributes` 的窗口永远不会显示——面板永久消失。因此必须
-/// 由周期 tick 静默补做，成功为止。
-/// 返回 true 表示本轮真的重新嵌入过，调用方需要重绘。
+/// 嵌入自愈守卫（2s 全屏检测 tick 调用）：静默重试至成功；返回 true 表示本轮刚重嵌入需重绘。
 pub fn reembed_if_lost(hwnd: HWND) -> bool {
     if EMBEDDED.load(Ordering::Acquire) && parent_is_current_taskbar(hwnd) {
-        // 已嵌入即「上一轮没有失败」：必须复位，否则「失败 → 成功 → 再失败」里恢复后的
-        // 第一次失败会因原因未被清空而漏记。
+        // 已嵌入即清零失败原因，避免恢复后再次失败漏记日志。
         clear_reembed_failure();
         return false;
     }
@@ -433,24 +368,19 @@ fn parent_is_current_taskbar(hwnd: HWND) -> bool {
     match get_taskbar_hwnd() {
         // SAFETY: GetParent 只查询父子关系，跨进程子窗口同样有效；父窗口无效时返回 Err。
         Some(h_taskbar) => unsafe { GetParent(hwnd).ok() == Some(h_taskbar) },
-        // 任务栏暂不存在（Explorer 重启竞态）：无法比较，维持现状不抢跑。新任务栏建立
-        // 后由 TaskbarCreated 触发完整重建，那才是这条路径的权威处理者。
+        // 任务栏暂不存在（Explorer 重启竞态）：维持现状，等 TaskbarCreated 重建。
         None => true,
     }
 }
 
-/// 任务栏定位的 `SetWindowPos` 标志集合（纯判定，便于单测）。
-/// `size_locked` 期间追加 `SWP_NOSIZE`：此时渲染器位图尺寸与实际 DPI 已经错位，尺寸的
-/// 提交权归 DPI 事务（`recovery::recover_dpi`）；若定位路径也改尺寸，事务失败后的回滚会在
-/// 下个 tick 被再次推翻，窗口尺寸将停在位图尺寸不匹配的一方。
+/// 定位 `SetWindowPos` 标志：`size_locked` 时追加 `SWP_NOSIZE`（尺寸提交权归 `recovery::recover_dpi`）。
 fn position_flags(size_locked: bool) -> SET_WINDOW_POS_FLAGS {
     let base = SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER;
     if size_locked { base | SWP_NOSIZE } else { base }
 }
 
 pub fn update_taskbar_position(hwnd: HWND) -> bool {
-    // 未嵌入时禁止按任务栏几何移动：calc_widget_rect 给出的是相对任务栏客户区的
-    // 坐标，对顶层窗口会被 SetWindowPos 当作屏幕坐标，反而把面板钉到无关位置。
+    // 未嵌入时禁止把任务栏客户区坐标应用到顶层窗口。
     if !EMBEDDED.load(Ordering::Acquire) {
         return false;
     }
@@ -460,10 +390,7 @@ pub fn update_taskbar_position(hwnd: HWND) -> bool {
     };
 
     let target = (display_x, display_y, display_width, display_height);
-    // 尺寸锁定有两种来源，语义相同：脏位（事务待重试）与「位图 DPI 已落后于有效 DPI」。
-    // 后者的必要性：calc_widget_rect 一取到新 DPI 就会给出新尺寸，而位图/字体还没重建——
-    // 若照常提交尺寸，就会出现「新窗口 + 旧位图」，BitBlt 只覆盖左上角、边缘露色键底色。
-    // 等 `sync_dpi` 提交完整几何即可。
+    // 脏位或位图 DPI 落后时锁尺寸，避免出现「新窗口 + 旧位图」。
     let size_locked = DPI_DIRTY.load(Ordering::Acquire) || crate::renderer::dpi_is_stale(hwnd);
     if LAST_RECT.with(|lp| lp.get()) == Some(target) {
         return false;
@@ -481,10 +408,7 @@ pub fn update_taskbar_position(hwnd: HWND) -> bool {
         )
         .is_ok()
     };
-    // 缓存只在「移动成功且本次真的提交了完整几何」时写入：SetWindowPos 瞬时失败
-    // （如 Explorer 重启竞态）时下个周期会重试，而不是因「矩形 == 缓存」被永久跳过；
-    // 尺寸被锁期间的调用带 `SWP_NOSIZE`，尺寸分量并未生效，提交缓存等于把未生效的
-    // 尺寸记成已生效。
+    // 仅在移动成功且未锁尺寸（完整几何已生效）时更新缓存。
     if moved && !size_locked {
         LAST_RECT.with(|lp| lp.set(Some(target)));
     }

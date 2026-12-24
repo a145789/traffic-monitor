@@ -22,11 +22,7 @@ if (currentBranch !== "main") {
   process.exit(1);
 }
 
-// 远端一致性校验：本地 main 与 origin/main 必须完全一致，否则拒绝发版。
-// 只查 ahead 不够：落后远端时 rev-list 同样为 0，脚本会跑完门禁、改完版本建完
-// commit/tag 后才在 push 时失败，正好落进“已改写版本后失败不要重跑”的状态。
-// 该检查位于四道门禁之前，失败时远端无任何副作用。
-// 发版需要推送，此处引入网络依赖是有意的。
+// 发版前须确认本地 main 与 origin/main 完全同步，避免改写版本后才在 push 失败。
 console.log("Checking local main is in sync with remote...");
 execSync("git fetch origin main", { stdio: "inherit" });
 const ahead = execSync("git rev-list --count origin/main..main", { encoding: "utf-8" }).trim();
@@ -78,8 +74,7 @@ if (issVersion !== currentVersion) {
   process.exit(1);
 }
 
-// 门禁必须全部在改版本之前执行：改写 Cargo.toml 版本后锁文件即过期，任何 --locked 命令必败。
-// 此时锁与基线天然一致，--locked 恰好验证“发版前基线是绿的”这一本意。
+// 门禁须在改版本前执行：改 Cargo.toml 后锁即过期，--locked 会失败。
 console.log("Running clippy...");
 execSync("cargo clippy --all-targets --locked -- -D warnings", { stdio: "inherit" });
 
@@ -105,10 +100,7 @@ writeFileSync("installer.iss", iss);
 console.log("Updating Cargo.lock...");
 execSync("cargo update --workspace", { stdio: "inherit" });
 
-// 改锁后重验：前置门禁验的是改锁前的依赖图，被发布的 commit 用的是改锁后的。
-// 此处只重跑 build、不重跑 test：`cargo update -w/--workspace` 只更新工作区包
-// （本次即根包版本元数据同步），第三方版本保持 pin，前置 test 结论依然有效；
-// 即使锁移动了第三方代码，release 工作流也会在 tag 提交上跑全量测试兜底。
+// 改锁后仅重跑 build：cargo update --workspace 只同步根包版本元数据，第三方版本仍 pin。
 console.log("Verifying post-lock build...");
 execSync("cargo build --release --locked", { stdio: "inherit" });
 
@@ -119,8 +111,7 @@ execFileSync("git", ["commit", "-m", `release: v${newVersion}`], { stdio: "inher
 console.log(`Creating tag v${newVersion}...`);
 execFileSync("git", ["tag", `v${newVersion}`], { stdio: "inherit" });
 
-// 单条命令一次推出本次分支与目标标签，不把本地其他无关标签推出。
-// 若此步失败，不要重跑脚本（版本已改写会撞增量检查），按下方指引手工续推。
+// 单条命令仅推送 main 与本次 tag；失败后勿重跑脚本，按提示手工续推。
 console.log("Pushing commit and tag to remote...");
 try {
   execSync(`git push origin main v${newVersion}`, { stdio: "inherit" });

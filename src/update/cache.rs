@@ -1,6 +1,4 @@
-//! 临时安装包缓存：路径、加锁打开/创建、启动期过期清理。
-//! 不变量：缓存是否复用由哈希校验裁决（见 `installer`），本文件只管“文件在哪、加什么锁打开、
-//! 过期才删”；有效期内的文件不得无条件删除。
+//! 临时安装包缓存与交接副本路径、共享锁打开/创建、启动期过期清理。
 
 use std::os::windows::fs::OpenOptionsExt;
 
@@ -38,13 +36,9 @@ pub(super) fn create_locked_installer(path: &std::path::Path) -> std::io::Result
         .open(path)
 }
 
-/// 启动期清理长期残留的临时安装包：仅删除超过缓存有效期的文件。
-/// 有效期内的文件是已通过哈希校验的可复用缓存（哈希不匹配的残留由 `do_update_check` 自行删除
-/// 重下）；无条件删除会摧毁缓存。时钟回拨导致 mtime 不可解析时保守保留。
+/// 启动期清理：交接副本按年龄门控避开活跃交接；安装包仅删超期残留（有效期内由哈希决定复用）。
 pub fn init_cleanup_temp() {
-    // 交接副本不是缓存：残留即历史交接的垃圾，清理有年龄门控——避开活跃交接：刚落盘的副本
-    // 可能正处在协调者「复制 → spawn」的窗口内，此刻删除会让 spawn 撞上 FILE_NOT_FOUND。
-    // 副本进程仍在跑时文件被映像占用，删除失败静默忽略（下次启动再清）。
+    // 交接副本按年龄门控避开「复制 → spawn」窗口；运行中映像占用时删除失败静默忽略。
     let helper_path = get_update_helper_path();
     let helper_stale = std::fs::metadata(&helper_path)
         .ok()

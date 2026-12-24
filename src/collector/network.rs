@@ -22,12 +22,8 @@ use crate::config::{
 use crate::state::{CONSECUTIVE_ZERO_COUNT, NET_SPEED_DOWN, NET_SPEED_UP};
 use crate::util::{diag, log_event};
 
-/// 允许统计的接口类型。数值取自 windows crate 的 `IpHelper`，勿在本文件手写。
-///
-/// 除以太网/WiFi 外必须含蜂窝物理承载 `WWANPP`（GSM 系）/`WWANPP2`（CDMA 系）：LTE/5G 模块
-/// 的流量由这两个类型承载，漏放会让网速恒显示 0。两者同为 NDIS 定义的物理承载类型，一并放行。
-/// 刻意不含 `IF_TYPE_PPP`(23)：拨号/PPPoE 的 WAN Miniport 名字含 "ppp"，会先被
-/// [`is_virtual_preferred_out`] 的虚拟偏好降级；该缺口需与偏好策略一并决策。
+/// 允许统计的接口类型（不含 `IF_TYPE_PPP`(23)，否则 WAN Miniport 会受虚拟偏好降级）。
+/// 须包含蜂窝物理承载 `WWANPP`/`WWANPP2`，否则 LTE/5G 流量恒为 0。
 const SUPPORTED_IF_TYPES: [u32; 4] = [
     IF_TYPE_ETHERNET_CSMACD,
     IF_TYPE_IEEE80211,
@@ -49,14 +45,8 @@ thread_local! {
     /// 本轮是否走了「零候选救回」；日志按进入该状态的那一次记一条（见
     /// `should_log_fallback`）。仅 UI 线程访问，故用 `Cell` 而非原子。
     static FALLBACK_ACTIVE: Cell<bool> = const { Cell::new(false) };
-    /// 合资格接口（`is_valid_interface` 且重建时刻 `OperStatus == Up`）的候选缓存：
-    /// 身份（LUID）+ 重建时刻的名字黑名单判定。
-    ///
-    /// 只缓存接口身份集合，不把缓存里的任何状态当作权威：每个 tick 仍用 `GetIfEntry2`
-    /// 现取完整行并重新执行 `is_valid_interface` 与 `OperStatus == Up` 判定，因此缓存中的
-    /// 网卡变为 Down 后会被本周期立即跳过。集合成员变化（拔插/禁用启用/链路 up-down）由
-    /// `NotifyIpInterfaceChange` 置失效标志触发重建，另有 `BLACKLIST_REFRESH_SECS` 低频
-    /// 全量刷新兜底。`None` 表示尚未建立或上次重建失败。仅 UI 线程读写。
+    /// 合资格 Up 接口的缓存（LUID + 虚拟网卡偏好判定）；每 tick 仍用 `GetIfEntry2` 重检。
+    /// 写：`rebuild_cache`（UI 线程）；失效触发：`NotifyIpInterfaceChange` 或 `BLACKLIST_REFRESH_SECS` 兜底。
     static CANDIDATE_CACHE: RefCell<Option<Vec<CachedInterface>>> = const { RefCell::new(None) };
     /// 缓存最近一次成功重建的时刻；低频全量刷新兜底的判据。仅 UI 线程读写。
     static CACHE_BUILT_AT: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -73,18 +63,10 @@ struct QueriedRow {
     virtual_preferred_out: bool,
 }
 
-/// 接口变更通知置位的缓存失效标志。
-///
-/// 写方：`on_ip_interface_change` 回调（系统只保证回调串行，不承诺固定线程）；
-/// 读/清方：UI 线程 `take_cache_rebuild_needed` 用 `swap(false)` 消费。回调只置这一位原子量，
-/// 不执行枚举、不访问 UI 线程独占的 `thread_local!`，也不在回调内取消注册。
+/// 缓存失效标志。写：`on_ip_interface_change` 回调（任意系统线程）；读/清：UI 线程 `swap(false)`。
 static CACHE_INVALIDATED: AtomicBool = AtomicBool::new(false);
 
-/// `NotifyIpInterfaceChange` 的注册句柄：0 表示未注册。
-///
-/// 唯一写方 `ensure_interface_notify`（成功注册才写入），唯一取走方
-/// `shutdown_network_notifications`（`swap(0)`，恰好一次），配对调用
-/// `CancelMibChangeNotify2`。
+/// `NotifyIpInterfaceChange` 句柄（0=未注册）。写：`ensure_interface_notify`；取走：`shutdown_network_notifications`（exactly-once）。
 static NOTIFY_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
 struct MibTable(*mut MIB_IF_TABLE2);
@@ -123,12 +105,7 @@ pub(crate) fn sampling_history_len() -> usize {
     INTERFACE_HISTORY.with(|hist| hist.borrow().len())
 }
 
-/// 采样一次全网卡流量并更新速率状态；断网/恢复消息投递给调用方提供的当前主窗口。
-/// 仅由 UI 线程调用：计数自增/清零与退避边沿判定全在同一线程内完成，故可用 Relaxed 派生
-/// 退避谓词。
-///
-/// 采集失败（全量枚举失败或单接口查询失败）按「不可用」早退：保持上次展示值、差分基线与
-/// 断网退避计数不变，不把 API 故障伪装成零流量。
+/// 采集一次流量并更新速率（UI 线程）；API 失败按「不可用」早退，保持上次展示值、基线与退避不变。
 pub fn collect_network(hwnd: HWND) {
     ensure_interface_notify();
 
@@ -276,13 +253,8 @@ fn finish_collection(hwnd: HWND, rows: &[QueriedRow]) {
     }
 }
 
-/// 候选收集 + 「零候选救回」的唯一实现（纯函数：只写 `out`，便于离线单测）。
-/// 类型白名单 + MAC + 排除过滤层是**承重判据**（决定生死），虚拟网卡偏好只是**偏好**：当承重
-/// 判据确有 up 接口、但一张都没通过虚拟偏好筛选时，退回忽略偏好选卡并返回 true，否则虚拟化
-/// 客户机（唯一网卡为非硬件虚拟网口）会恒为 0 B/s 并被判成断网退避。仍只选一张、仍由
-/// `select_winner_interface` 每周期独立择大，不改「同一周期同一张卡、不累加、不跨周期粘滞
-/// 赢家」的不变量。类型/MAC 判据本身误杀救不回来；被标记偏好的接口并非唯一候选时不触发救回。
-/// 每周期对现取的行重新执行 `is_valid_interface` 与 `OperStatus == Up` 判定。
+/// 收集本周期候选并处理「零候选救回」（纯函数，每 tick 重检 `is_valid_interface` 与 `IfOperStatusUp`）。
+/// 虚拟偏好仅影响优先级；若合格 Up 接口全被偏好排除则退回全部合格接口，避免纯虚拟网卡环境恒显示 0 B/s。
 fn fill_candidates(out: &mut HashMap<u64, (u64, u64)>, rows: &[QueriedRow]) -> bool {
     out.clear();
 
@@ -333,11 +305,7 @@ fn report_zero_candidate_fallback(fell_back: bool) {
     });
 }
 
-/// 接口变更通知回调：只置原子失效标志。
-///
-/// 系统只保证回调串行，不承诺固定线程；因此这里不访问 UI 线程独占的 `thread_local!`、不枚举
-/// 接口，也不在回调内调用 `CancelMibChangeNotify2`（从回调自身取消注册可能死锁）。回调参数中的
-/// `MIB_IPINTERFACE_ROW` 也不是完整的 `MIB_IF_ROW2`，不用于重建候选列表。
+/// 接口变更通知回调：仅置原子标志（不访问 UI `thread_local!`，禁止回调内调 `CancelMibChangeNotify2` 防死锁）。
 unsafe extern "system" fn on_ip_interface_change(
     _caller_context: *const std::ffi::c_void,
     _row: *const MIB_IPINTERFACE_ROW,
@@ -394,11 +362,8 @@ fn post_to_main(hwnd: HWND, msg: u32) {
     }
 }
 
-/// 类型白名单 + MAC 非零 + 排除过滤模块接口；虚拟网卡偏好由调用方随后叠加。
-///
-/// 各判据不可互相替代：类型白名单是显式的产品范围声明，其增删须按类型逐个决策，不能靠
-/// 名字兜底代替；过滤层由系统标志 `FilterInterface` 排除；虚拟网卡偏好只影响同周期多候选
-/// 时的优先级，不决定接口能否参与统计。
+/// 接口资格判据：类型白名单 + MAC 非零 + 排除 `FilterInterface`（虚拟网卡偏好随后叠加）。
+/// 不要求 `HardwareInterface`：Hyper-V/WSL2/Docker 的 vEthernet 等虚拟网口为 false。
 fn is_valid_interface(row: &MIB_IF_ROW2) -> bool {
     if !SUPPORTED_IF_TYPES.contains(&row.Type) {
         return false;
@@ -408,11 +373,7 @@ fn is_valid_interface(row: &MIB_IF_ROW2) -> bool {
         return false;
     }
 
-    // 过滤模块接口（NDIS 轻量过滤层：WFP/QoS/虚拟 WiFi 过滤驱动等）不是独立网卡，只是镜像
-    // 底层接口的计数器；它们的类型与 MAC 往往和底层接口相同，不排除会让候选数被过滤层放大
-    // （每个物理接口挂多个过滤层）。只排除 FilterInterface，不要求 HardwareInterface 或
-    // ConnectorPresent：Hyper-V / WSL2 / Docker Desktop 下承载真实流量的 vEthernet 等虚拟
-    // 网口 HardwareInterface=false，要求硬件标志会让这些环境网速恒为 0。
+    // 过滤层（WFP/QoS 等）镜像底层接口计数，排除以防重复放大候选。
     if row.InterfaceAndOperStatusFlags._bitfield & FILTER_INTERFACE_FLAG != 0 {
         return false;
     }
@@ -425,15 +386,8 @@ fn wide_field_to_string(field: &[u16]) -> String {
     String::from_utf16_lossy(&field[..len])
 }
 
-/// 虚拟网卡偏好判据：原生字段为主、名字启发式为辅，只作**偏好**不单独决定生死。
-///
-/// - `HardwareInterface=false`：vEthernet / TAP / VPN / Wi-Fi Direct 等非硬件接口优先度
-///   低于硬件接口；但绝不作为排除条件（Hyper-V/WSL2/Docker 仅剩虚拟网口时由零候选救回放行）。
-/// - 名字关键字：保留既有虚拟设备名偏好，兜住自报 `HardwareInterface=true` 的虚拟适配器；
-///   名称取自 `MIB_IF_ROW2` 自带的 `Alias`/`Description`，不再调用 `GetAdaptersAddresses`。
-///
-/// 候选全灭时由 [`fill_candidates`] 的零候选救回忽略本偏好，故宽带子串（`tap`/`ppp`/`vpn` 等）
-/// 即便误伤，也不会再让用户永久看到 0 B/s。
+/// 虚拟网卡偏好（仅作偏好，全灭时由 `fill_candidates` 救回）：
+/// 优先 `HardwareInterface=false`，并以 `MIB_IF_ROW2` 的 `Alias`/`Description` 关键字启发式兜底。
 fn is_virtual_preferred_out(row: &MIB_IF_ROW2) -> bool {
     if row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE_FLAG == 0 {
         return true;

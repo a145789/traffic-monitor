@@ -6,9 +6,7 @@ use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTAT
 use crate::state::{CPU_USAGE, MEM_USAGE};
 use crate::util::filetime_to_u64;
 
-// 上次 CPU 采样基线。`None` 即无基线：数据结构本身表达「基线存在与否」，
-// 不另设初始化标志。仅 UI 线程读写（`TIMER_ID_CPU_MEM` tick 与
-// `reset_cpu_baseline`，后者也来自同一消息循环），`Cell` 已足够。
+// 上次 CPU 采样基线；`None` 即无基线。写/读：UI 线程（`Cell`）。
 thread_local! {
     static CPU_BASELINE: Cell<Option<CpuTimes>> = const { Cell::new(None) };
 }
@@ -73,8 +71,7 @@ pub fn collect_cpu() {
             return;
         }
 
-        // 两处饱和各自独立，故减法侧也必须饱和：idle_diff > total（近不可构造）时
-        // 饱和为 0% 写入、下一周期自愈，此处选择钳制而非保持上次值。
+        // 减法同样饱和：idle_diff > total 时钳制为 0%，下周期自愈。
         let usage = (total.saturating_sub(idle_diff) * 100 / total).min(100) as u32;
         CPU_USAGE.store(usage, Ordering::Relaxed);
     });

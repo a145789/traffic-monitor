@@ -1,9 +1,6 @@
-//! 全局运行状态（原子变量）。config 存编译期常量，state 存运行时可变全局状态。
-//! ## 内存序约定
-//! - **Relaxed**：单写多读的展示/开关类字段，或同一线程内定时器读写。
-//! - **Acquire / Release / AcqRel**：跨线程握手（更新工作线程、句柄发布/订阅）。
-//!
-//! `SUSPEND_REASONS` 的位协议（fetch_or/fetch_and + AcqRel）封装在 [`SuspendReasons`] 方法上，调用方不得绕过 API 直接操作原子量。
+//! 全局运行时原子状态（`config.rs` 存编译期常量）。
+//! 内存序：展示/开关类用 `Relaxed`；跨线程握手用 `Acquire`/`Release`/`AcqRel`。
+//! `SUSPEND_REASONS` 须经 [`SuspendReasons`] 方法访问，不得绕过封装。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -32,58 +29,47 @@ impl SuspendReasons {
         self.0.fetch_or(reason, Ordering::AcqRel)
     }
 
-    /// 清除一个暂停原因，返回清除前的位集（与 [`SuspendReasons::suspend`] 对称）。
-    ///
-    /// 「本次是否真的构成恢复边沿」由属主在此给出：调用方读返回值里本原因位是否还在即可。
-    /// 对已清除的位重复调用幂等，此时 `previous & reason == 0`。
+    /// 清除指定原因并返回清除前的位集；已清位时幂等（`previous & reason == 0`）。
     pub fn resume(&self, reason: u32) -> u32 {
         self.0.fetch_and(!reason, Ordering::AcqRel)
     }
 }
 
-/// 全局暂停原因位集。读写：AcqRel / Acquire（见 [`SuspendReasons`] 方法注释）。
+/// 全局暂停原因位集；写/读：`AcqRel` / `Acquire`（见 [`SuspendReasons`]）。
 pub static SUSPEND_REASONS: SuspendReasons = SuspendReasons::new();
 
-/// 本组件所在显示器上，前台窗口是否全屏（非系统全局全屏）。
-/// 读写：Acquire / Release（定时器与全屏检测）。
+/// 本组件所在显示器前台窗口是否全屏；写：`suspend`；读：定时器（`Release`/`Acquire`）。
 pub static MONITOR_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
-/// DPI 资源重建失败后置位：窗口几何与渲染器位图/字体可能不一致，须由 DPI 事务重试
-/// （见 `recovery::recover_dpi`）。
-/// 唯一真值源：置位 2 处（`sync_dpi` 发现位图落后、`bind_display_and_timers` 失败分支），清位
-/// 1 处（`recover_dpi` 四步全成功后），读 3 处（`sync_dpi` 入口门、`recover_dpi` 前提、
-/// `update_taskbar_position` 的尺寸锁定——脏位期间只改位置、不改尺寸、不提交缓存）。
-/// 读写：Release / Acquire；写读虽同在 UI 线程，仍与 `MONITOR_FULLSCREEN` 保持同一内存序。
+/// DPI 资源重建失败脏位（`Release`/`Acquire`）。
+/// 写：`recovery::sync_dpi` 与 `main::bind_display_and_timers` 置位，`recovery::recover_dpi` 清位；
+/// 读：`sync_dpi`、`recover_dpi`、`window::update_taskbar_position`（期间锁尺寸）。
 pub static DPI_DIRTY: AtomicBool = AtomicBool::new(false);
 
-/// 允许自动检查更新。读写：Relaxed（非关键段开关，同进程）。
+/// 允许自动检查更新；写/读：`Relaxed`（UI 开关 / 更新检查门）。
 pub static ENABLE_AUTO_UPDATE: AtomicBool = AtomicBool::new(true);
 
-/// 更新检查进行中。读写：AcqRel / Release（主线程与更新工作线程握手）。
+/// 更新检查进行中；写/读：`AcqRel` / `Release`（主线程与更新工作线程握手）。
 pub static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-/// 上行速率（B/s）。读写：Relaxed（采集写、渲染读）。
+/// 上行速率（B/s）；写：采集；读：渲染（`Relaxed`）。
 pub static NET_SPEED_UP: AtomicU32 = AtomicU32::new(0);
 
-/// 下行速率（B/s）。读写：Relaxed。
+/// 下行速率（B/s）；写：采集；读：渲染（`Relaxed`）。
 pub static NET_SPEED_DOWN: AtomicU32 = AtomicU32::new(0);
 
-/// 连续零速计数；退避状态由其派生（`>= BACKOFF_ZERO_THRESHOLD` 即退避）。
-/// 读写：Relaxed（采集计数）/ Release（主线程恢复路径清零），均为同一 UI 线程内的定时器读写。
+/// 连续零速计数（`>= BACKOFF_ZERO_THRESHOLD` 派生退避）；写：采集(`Relaxed`)/恢复(`Release`)，读：定时器(`Relaxed`)。
 pub static CONSECUTIVE_ZERO_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// 复位网络退避：清零连续零速计数，恢复快速采样。
-///
-/// 计数的自增属主在 `collector::network`，但 suspend 反向调用 collector 会新增依赖边，故把
-/// 清零入口放在计数器所在的 state。清零须在 `sync_monitoring_timers` 读取派生退避谓词之前完成。
+/// 清零连续零速计数以恢复快速采样；须在 `sync_monitoring_timers` 前调用（避免 `suspend` 反向依赖 `collector`）。
 pub fn reset_network_backoff() {
     CONSECUTIVE_ZERO_COUNT.store(0, Ordering::Release);
 }
 
-/// CPU 使用率（0-100）。读写：Relaxed（采集写、渲染读）。
+/// CPU 使用率（0–100）；写：采集；读：渲染（`Relaxed`）。
 pub static CPU_USAGE: AtomicU32 = AtomicU32::new(0);
 
-/// 内存使用率（0-100）。读写：Relaxed。
+/// 内存使用率（0–100）；写：采集；读：渲染（`Relaxed`）。
 pub static MEM_USAGE: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
@@ -95,8 +81,7 @@ mod tests {
 
     #[test]
     fn lock_then_monitor_off_then_monitor_on_still_suspended() {
-        // SuspendReasons 是位集，suspend/resume 满足交换律，反向加锁顺序是同一定律的
-        // 对称推论，不另立用例。留本条因"显示器已开启但未解锁"更贴近真实故障场景。
+        // 位集操作满足交换律，仅覆盖「亮屏未解锁」典型场景。
         let state = SuspendReasons::new();
 
         state.suspend(SUSPEND_REASON_SESSION);

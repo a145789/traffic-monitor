@@ -31,12 +31,11 @@ thread_local! {
     static TRAY_DATA: RefCell<Option<NOTIFYICONDATAW>> = const { RefCell::new(None) };
 }
 
-/// 创建托盘图标。返回 false 表示图标不存在（调用方据此知道状态机里没有图标，
-/// 如 `NIM_ADD` 失败时不得把 `nid` 存进 `TRAY_DATA` 让移除/重建路径误判）。
+/// 创建托盘图标；失败返回 false 并确保 `TRAY_DATA` 为空（防止移除/补建误判）。
 pub fn create_tray_icon(hwnd: HWND) -> bool {
     let Ok(hinstance) = module_instance() else {
         diag!("创建托盘图标失败: 无法获取模块实例");
-        // 失败早退同样置空：返回 false 时 `TRAY_DATA` 必为空，不留旧句柄让移除/重建路径误判。
+        // 失败早退须置空，保证返回 false ⇔ TRAY_DATA 为空。
         TRAY_DATA.with(|t| *t.borrow_mut() = None);
         return false;
     };
@@ -53,8 +52,7 @@ pub fn create_tray_icon(hwnd: HWND) -> bool {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
-        // NOTIFYICON_VERSION_4 默认抑制标准悬浮提示（szTip 不显示），必须同时置 NIF_SHOWTIP 才展示
-        // tooltip；v4 又是右键菜单（WM_CONTEXTMENU 经 lParam 低字分发）所必需，二者缺一不可。
+        // v4 默认抑制标准悬浮提示，须同时置 NIF_SHOWTIP；v4 为 WM_CONTEXTMENU 分发所必需。
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_SHOWTIP | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY,
         hIcon: hicon,
@@ -73,9 +71,7 @@ pub fn create_tray_icon(hwnd: HWND) -> bool {
         return false;
     }
 
-    // v4 语义是右键菜单所必需；SETVERSION 失败时回调停留在 v0（右键发 WM_RBUTTONUP，菜单静默
-    // 失灵）。此处仅对瞬态失败同版本重试一次；旧 shell 不支持 V4 时仍会失败，由 diag 留痕，
-    // 不做版本降级（降级需连带处理 WM_RBUTTONUP）。
+    // v4 为右键菜单必需，失败重试一次；不做降级（降级须另行处理 WM_RBUTTONUP）。
     if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid) }.as_bool() {
         diag!("托盘图标 NIM_SETVERSION 失败，重试一次");
         let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid) };
@@ -101,12 +97,7 @@ pub fn remove_tray_icon() {
     });
 }
 
-/// 托盘图标缺失时补建一次（恢复调度器每个周期调用）。
-///
-/// `TRAY_DATA` 非空 ⟺ 图标存在（见 [`remove_tray_icon`]），它就是「是否需要补做」的唯一真值源：
-/// 非空直接返回，**不重复 `NIM_ADD`**（重复添加不会覆盖既有图标，只会多出一个绑定同一窗口的
-/// 图标）。返回 false 表示本轮真的尝试了补建且失败，由下个恢复周期继续补——托盘是唯一的 UI
-/// 入口，没有图标时退出、开机自启、更新开关全部不可达，不能只等下一次 Explorer 重建。
+/// 托盘图标缺失时补建一次（`TRAY_DATA` 非空 ⇔ 存在，避免重复 `NIM_ADD` 产生双图标）。
 pub fn ensure_tray_icon(hwnd: HWND) -> bool {
     if TRAY_DATA.with(|t| t.borrow().is_some()) {
         return true;
@@ -217,8 +208,7 @@ pub fn show_context_menu(hwnd: HWND) {
 
     build_menu(hmenu);
 
-    // TPM_RETURNCMD：先取命令，再把前台权交还任务栏，最后执行，避免更新弹窗
-    // 关闭后焦点回落主进程并初始化第三方 IME（见 AGENTS.md）。
+    // TPM_RETURNCMD：先取命令并将前台权交还任务栏后再执行，避免更新弹窗关闭后焦点回落触发 IME。
     // SAFETY: hmenu 由 MenuGuard 持有至 TrackPopupMenu 返回；菜单文本由菜单自身持有。
     let selected_item = unsafe {
         let _ = SetForegroundWindow(hwnd);
@@ -267,8 +257,7 @@ fn toggle_autostart() {
     if is_autostart_enabled() {
         reg_remove_value(REG_PATH_RUN, APP_NAME);
     } else if let Ok(exe_path) = std::env::current_exe() {
-        // OsString 直拼引号：不经 String 中转，安装目录含非 Unicode 可解码字符时自启项无损；
-        // 读取侧（is_autostart_enabled）只判存在性，不动。
+        // OsString 直拼引号，无损保留非 Unicode 路径。
         let mut quoted = std::ffi::OsString::from("\"");
         quoted.push(&exe_path);
         quoted.push("\"");
@@ -310,7 +299,7 @@ mod tests {
     #[test]
     fn menu_shape_matches_command_routes() {
         // SAFETY: 本测试线程创建弹出菜单，用例末尾 DestroyMenu 配对释放。
-        // 不用 MenuGuard：ffi_guard 的计数用例要求它是默认门禁下唯一构造点。
+        // 不用 MenuGuard：ffi_guard 的释放计数用例要求其为默认门禁下唯一构造点。
         let hmenu = unsafe { CreatePopupMenu() }.unwrap();
         let autostart = is_autostart_enabled();
         let auto_update = ENABLE_AUTO_UPDATE.load(Ordering::Relaxed);
@@ -355,8 +344,7 @@ mod tests {
                 MFS_UNCHECKED
             }
         );
-        // UPDATE_IN_PROGRESS 在并行测试里有写者（protocol.rs 的复位用例），
-        // 只锁定文案与置灰态来自同一快照，不对标志本身做精确断言。
+        // 并行测试会改写 UPDATE_IN_PROGRESS，仅断言文案与置灰态成对一致。
         let (text, state) = menu_item(hmenu, 4);
         assert!(
             (text == "检查更新中..." && state == MFS_DISABLED)

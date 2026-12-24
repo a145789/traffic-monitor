@@ -21,7 +21,7 @@ if (tag) {
 }
 
 function findISCC(): string | null {
-  // 仅查系统标准安装路径 + PATH（where 兜底）：个人机器路径禁止入库。
+  // 仅查标准安装路径与 PATH，禁止硬编码个人路径。
   const candidates = [
     "C:\\Program Files\\Inno Setup 7\\ISCC.exe",
     "C:\\Program Files (x86)\\Inno Setup 7\\ISCC.exe",
@@ -50,11 +50,8 @@ if (tag) {
 
 try {
   console.log("Building release...");
-  // TRAFFIC_MONITOR_DEV_BUILD 是「开发版」判定的唯一来源（build.rs 注入 →
-  // src/config.rs 的 DEV_BUILD）：这一行不可删，删掉后 dev 包会在手动检查更新时
-  // 谎称「当前已是最新版本」。带 tag 的打包一律视为非发布构建，不带 tag 的常规
-  // 打包保持和 CI 一致：既注入标记，也要主动清掉外部环境里同名的变量，
-  // 否则 shell 里 export 过它的人会打出一个自称开发版的常规包。
+  // TRAFFIC_MONITOR_DEV_BUILD 为开发版唯一真值源（build.rs → config::DEV_BUILD）：
+  // 带 tag 时注入；常规打包显式删除，避免继承外部环境变量。
   const buildEnv = { ...process.env };
   if (tag) {
     buildEnv.TRAFFIC_MONITOR_DEV_BUILD = "1";

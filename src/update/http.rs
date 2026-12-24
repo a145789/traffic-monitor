@@ -1,8 +1,4 @@
-//! WinHTTP 抓取与友好的中文错误映射。
-//! 元数据走 `fetch_url`（整包内存，上限仅 4KiB）；安装包走 `fetch_to_file`（固定缓冲复用、边读
-//! 边写，上限 `INSTALLER_MAX_BYTES`），后者另接受调用方注入的取消谓词并在每个数据块判一次：
-//! 取消走独立的 `FetchFileError::Cancelled`，不与下载失败同义（否则会触发一次完整的第三方代理
-//! 重下）。
+//! WinHTTP 抓取与中文错误映射：元数据走 `fetch_url`，安装包走流式 `fetch_to_file`（支持逐块取消）。
 
 use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows::Win32::Networking::WinHttp::*;
@@ -92,8 +88,7 @@ impl HttpGet {
             ));
         }
 
-        // SAFETY: h_session 有效；超时值均为正 i32 毫秒数。
-        // 超时设置失败直接早退：全仓唯一一次设置，静默继续会退回 WinHTTP 默认超时。
+        // 超时设置失败直接早退，防止退回 WinHTTP 默认超时。
         unsafe {
             WinHttpSetTimeouts(
                 handles.h_session,
@@ -242,12 +237,8 @@ pub(super) fn fetch_url(
     Ok(response)
 }
 
-/// 流式下载安装包：边 `WinHttpReadData` 边写文件。
-/// 固定复用 `HTTP_READ_CHUNK_BYTES` 缓冲，累计字节上限按实际读到为准（不只信 Content-Length）；
-/// 调用方应传入已用 `create_new(true)` + `FILE_SHARE_READ` 建好的写锁文件。本函数不产出校验
-/// 结论：安装包是否可信的唯一裁决是锁定句柄的重算哈希（`installer::fetch_verified_installer`）。
-/// 失败返回结构化错误：抓取段为 `Download`（可回落第三方代理重下），写入段为 `Local`（本地故障，
-/// 直接返回不再回落），取消为独立变体 `Cancelled`（不回落、不重试，调用方静默放弃）。文案均带中文 `op`，调用方按变体映射，不要匹配文案猜来源。
+/// 流式下载安装包（边读边写，按实际读取累计字节上限）；信任裁决见 `installer::fetch_verified_installer`。
+/// 调用方须按变体分流：`Download` 可回落代理，`Local` 直接中止，`Cancelled` 静默放弃。
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum FetchFileError {
     Download(String),
@@ -261,8 +252,7 @@ impl From<String> for FetchFileError {
     }
 }
 
-/// `should_continue` 由调用方注入（父进程存活判定），每个数据块判一次（粒度即块大小）；返回
-/// false 时立即以 `Cancelled` 收尾，不再做任何网络或磁盘动作。
+/// `should_continue` 每个数据块检查一次，返回 false 立即以 `Cancelled` 终止。
 pub(super) fn fetch_to_file(
     host: &str,
     path: &str,

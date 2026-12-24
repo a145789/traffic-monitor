@@ -72,8 +72,7 @@ impl Sha256 {
     }
 }
 
-/// 整包一次性哈希，仅供已知答案与流式一致性单测保留。
-/// 生产路径禁止使用：安装包必须走流式增量，避免随包大小线性常驻内存。
+/// 整包一次性哈希（仅测试用；生产须走流式增量避免随包大小常驻内存）。
 #[cfg(test)]
 pub(super) fn compute_sha256_hex(data: &[u8]) -> Result<String, String> {
     let hash = Sha256::new()?;
@@ -81,8 +80,7 @@ pub(super) fn compute_sha256_hex(data: &[u8]) -> Result<String, String> {
     hash.finish()
 }
 
-/// 对任意可读流做增量哈希。当前生产路径在下载完成后对锁定句柄做增量重验；
-/// 下载阶段只负责流式写盘。调用方负责累计字节上限；本函数只管喂数，不截断。
+/// 对可读流计算增量 SHA-256（大写 hex）；累计字节上限由调用方控制。
 pub(super) fn compute_sha256_hex_reader(reader: &mut impl std::io::Read) -> Result<String, String> {
     let hash = Sha256::new()?;
     let mut buf = [0u8; HASH_READ_BUF_BYTES];
@@ -97,9 +95,7 @@ pub(super) fn compute_sha256_hex_reader(reader: &mut impl std::io::Read) -> Resu
     hash.finish()
 }
 
-/// 对已加只读共享锁的安装器句柄重算哈希。
-/// 不变量：调用方必须已持有 `FILE_SHARE_READ` 锁；本函数只在该句柄上读，
-/// 不按路径另开文件，避免“验后另开锁”的 TOCTOU 窗口。
+/// 对已持 `FILE_SHARE_READ` 锁的安装包句柄重算哈希（禁止按路径另开，防止 TOCTOU）。
 pub(super) fn compute_sha256_hex_locked(file: &mut std::fs::File) -> Result<String, String> {
     use std::io::Seek;
     file.rewind()

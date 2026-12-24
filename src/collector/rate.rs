@@ -1,8 +1,6 @@
-//! 速率归一化与"最大流量单网卡"选择：纯函数，无 I/O，全部可单测。
-//! TODO(no-instant-rewind): 本模块是仓库里唯一成片做 `Instant` 差分的地方——**禁止用
-//! `Instant - Duration` 表达「过去的时刻」**。Windows 上 `Instant` 以 QPC 为原点，开机初期回推
-//! 会 panic，而 release 是 `panic = "abort"`，整个常驻进程会静默消失。需要「更早的时刻」时改用
-//! deadline 语义，或 `checked_sub` 后显式处理 `None`。活例见 `update::next_check_deadline`。
+//! 速率归一化与单卡择大（纯函数，无 I/O）。
+//! 不变量：禁止用 `Instant - Duration` 回推过去时刻（Windows QPC 原点下开机初期会 panic，release 为 abort）；
+//! 须改用 deadline 语义或 `checked_sub`。
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -15,8 +13,7 @@ pub(super) struct Sample {
     pub(super) sampled_at: Instant,
 }
 
-/// 选择总流量（上行+下行）最大的单一网卡，更新历史并清理已离线 LUID。
-/// 每 tick 独立重新择大，无跨周期赢家粘滞、无多卡累加（见 AGENTS.md 第 3 条）。
+/// 选择总流量最大的单一网卡，更新历史并清理离线 LUID（不累加、不跨周期粘滞）。
 pub(super) fn select_winner_interface(
     current_data: &HashMap<u64, (u64, u64)>,
     history: &mut HashMap<u64, Sample>,
@@ -58,10 +55,7 @@ pub(super) fn select_winner_interface(
     (best_speed_down, best_speed_up)
 }
 
-/// 将"累计字节差值"按实际经过的毫秒数归一化为"每秒字节"。
-/// 计算全程在 `u128` 下进行：`delta_bytes` 以完整 u64 参与乘除，仅在最终落盘 u32 时才截断，
-/// 避免「先截后除」在大流量 + 长间隔组合下低估真实速率。`u64 * 1000` 上限约 1.8e22，远小于
-/// u128::MAX，无溢出风险。
+/// 按实际经过毫秒数归一化为 B/s；全程用 `u128` 防止大流量长间隔先截断后除低估速率。
 fn normalize_bytes_per_sec(delta_bytes: u64, elapsed_ms: u64) -> u32 {
     let ms = elapsed_ms.max(1) as u128;
     let scaled = delta_bytes as u128 * 1000 / ms;

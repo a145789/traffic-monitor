@@ -6,10 +6,7 @@
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// 测试专用释放计数：`Drop` 恰好执行一次的可观测手段。
-/// 不用句柄重操作作探针——句柄槽复用会带来假红（互斥量探针在默认并行下约 2/16 轮误报），
-/// 而二次关闭/销毁在复用时还会关掉他人的活对象。计数只在 `#[cfg(test)]` 编译，
-/// release 产物无此符号、无额外开销。
+/// 仅测试用释放计数（避免用会被 OS 复用的句柄作探针产生假红）。
 #[cfg(test)]
 pub(crate) static MUTEX_GUARD_DROPS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
@@ -54,9 +51,8 @@ mod tests {
 
     #[test]
     fn test_menu_guard_drop_runs_exactly_once() {
-        // 本用例是默认门禁下 MenuGuard 的唯一构造点（生产侧 show_context_menu 无单测覆盖），
-        // 计数断言精确，不受并行测试干扰。
-        // SAFETY: 本测试线程创建空弹出菜单，成功后所有权移入守卫。
+        // 计数断言精确（默认门禁下唯一构造点），不受并行测试干扰。
+        // SAFETY: 本测试线程创建空弹出菜单，成功后所有权移入 MenuGuard。
         let drops_before = MENU_GUARD_DROPS.load(Ordering::SeqCst);
         let hmenu = unsafe { windows::Win32::UI::WindowsAndMessaging::CreatePopupMenu() }.unwrap();
         let guard = MenuGuard(hmenu);

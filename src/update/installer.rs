@@ -1,9 +1,5 @@
-//! 安装器管线：缓存复用、流式下载、默认动词启动、等待收场读退出码、主进程退出等待、
-//! 安装交接向临时副本进程的移交。不变量：构造 `VerifiedInstaller` 的唯一依据是锁定
-//! 句柄的重算哈希（`compute_sha256_hex_locked`），不按路径另开文件。
-//! 移交理由：协调者与主程序是**同一个 exe** 的两个进程，安装器复制阶段必须覆写该
-//! exe，而运行中的映像不可覆写/删除；留在原地等收场必然撞占用、静默失败后旧版本被
-//! 拉起。故把「重验→启动→等收场→补拉起」交给临时副本并立即退出让出映像。
+//! 安装器管线：缓存复用、流式下载、锁句柄重验、临时副本交接与启动收场。
+//! 不变量：`VerifiedInstaller` 仅能由锁定句柄重算哈希构造，禁止按路径另开文件。
 
 use std::os::windows::process::CommandExt;
 use std::process::Stdio;
@@ -46,30 +42,18 @@ const _: () = assert!(
 pub(super) struct VerifiedInstaller {
     pub(super) version: String,
     path: std::path::PathBuf,
-    /// 校验本安装包所依据的期望哈希（hex，来自 version.txt 元数据）。安装交接移交时
-    /// 随路径一并传递，副本据此对同一文件重验身份（AGENTS.md：安装包信任必须绑定到
-    /// 最终启动的同一对象身份）。
+    /// 期望 SHA-256（hex），供交接副本对同一文件重验身份。
     expected_hash_hex: String,
-    // 保持只读共享句柄直到 ShellExecuteExW 返回：拒绝其他进程改写或替换已校验文件，
-    // 且不与映像加载器的 FILE_SHARE_READ|FILE_SHARE_DELETE 打开方式冲突（持写句柄
-    // 启动必失败 32）。
+    // 持只读共享锁至 ShellExecuteExW 返回（持写句柄会与映像加载器冲突失败 32）。
     _file_lock: std::fs::File,
 }
 
-/// 已启动的安装器进程（`SEE_MASK_NOCLOSEPROCESS` 取回）：Drop 关闭句柄，
-/// [`wait_for_exit_code`](Self::wait_for_exit_code) 等它收场。
-/// 必须由交接进程持有并等待：`[Run]` 条目刻意**不带** `skipifsilent`，安装成功收尾
-/// 时由它拉起；而安装器「起来了但没能收尾」（复制失败、被杀软占用、崩溃/回滚）时
-/// `[Run]` 不执行，旧实例已退出让出映像——没人拉起组件，用户看到组件凭空消失。
+/// 已启动的安装器进程句柄（`SEE_MASK_NOCLOSEPROCESS`），`Drop` 关闭句柄。
+/// 须等待收场：安装器未成功收尾时 `[Run]` 不执行，旧实例已退出，须由交接进程补拉起。
 pub(super) struct InstallerProcess(HANDLE);
 
 impl InstallerProcess {
-    /// 等安装器收场并读 Inno 退出码；`None` 表示等待超时或取码失败（结果未知）。
-    ///
-    /// 上界 `INSTALLER_EXIT_WAIT_TIMEOUT_MS`（远大于任何健康安装）只兜「安装器永不收场」：
-    /// 无上界等待会让本子进程与跨进程更新互斥量被永久占住，而组件早已随旧实例退出——
-    /// 那是"永久冻结的假活"。超时按结果未知处置，调用方会重新拉起组件。官方退出码表：
-    /// 0 = 成功跑完；其余任何值都表示没跑完（初始化失败 / 取消 / 致命错误 / 回滚）。
+    /// 等待安装器收场并返回 Inno 退出码（0=成功，非 0=未跑完，None=超时或取码失败）。
     pub(super) fn wait_for_exit_code(self) -> Option<u32> {
         // SAFETY: 句柄由成功的 ShellExecuteExW + SEE_MASK_NOCLOSEPROCESS 唯一取得，本类型
         // 是它的唯一持有者（Drop 中关闭一次，此处不关闭）。两个 API 都只读该句柄指向的
@@ -94,23 +78,16 @@ impl Drop for InstallerProcess {
     }
 }
 
-/// 启动安装器失败的三种归因；成功的一侧由 [`InstallerProcess`] 承载。
-///
-/// 刻意不含「已启动」这样的单位变体：启动成功即拿到进程句柄，「忘了等它收场」
-/// 在类型上就写不出来。
+/// 启动安装器失败归因（成功由 [`InstallerProcess`] 承载，强制类型层面等待收场）。
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum InstallerLaunch {
     Cancelled,
     Failed(u32),
-    /// 启动失败但 `Err` 不带裸 Win32 码（HRESULT 非 `FACILITY_WIN32`，或裸码恰为 0）。
-    /// 与 `Failed` 分开是为了不把「错误码: 0」这种没有信息的话弹给用户：该分支只写
-    /// 日志，恢复处置与 `Failed` 一致（见 `update::subprocess_main`）。
+    /// 无裸 Win32 码的失败（只记日志，恢复处置同 `Failed`，见 `run_install_handoff`）。
     FailedWithoutCode,
 }
 
-/// 锁定句柄重验的失败归因：**打不开**与**内容不符**必须分开——前者可能是杀软实时
-/// 扫描以写方式持有文件（`ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION`，可自愈、
-/// 值得重试），后者重试没有意义。
+/// 锁定句柄重验失败归因：区分瞬态打开失败（可重试）与内容层失败（终局）。
 enum VerifyFailure {
     /// 打开失败（内容尚未读到）：`io::Error` 自带裸码，交调用方判是否值得重试。
     Open(std::io::Error),
@@ -118,9 +95,7 @@ enum VerifyFailure {
     Content,
 }
 
-/// 锁定句柄重验的唯一构造路径：打开路径为只读共享锁，对锁定句柄重算哈希并与期望值
-/// 比对，一致才构造持锁体。不探针 `exists()`（加锁与哈希以 Err 表达缺失）；失败归因
-/// 见 [`VerifyFailure`]。锁随 `VerifiedInstaller` 持有至安装器启动返回。
+/// 打开只读共享锁并重算哈希；一致才构造 [`VerifiedInstaller`]。
 fn verify_locked_installer(
     path: std::path::PathBuf,
     version: &str,
@@ -140,12 +115,8 @@ fn verify_locked_installer(
     })
 }
 
-/// [`verify_locked_installer`] 的唯一包装：缓存复用与安装交接副本重验都走这里，
-/// 「打开失败怎么办」只有一份解释权（判据见 [`should_retry_verify`]）。
-/// 要重试的原因：打开可能撞上外部进程以写方式持有文件（典型是杀软实时扫描刚写完的
-/// 安装包），属可自愈瞬态；折叠成「缓存不可用」会先删再重下，而 `create_new` 撞的是
-/// 同一个占用者——一次本可复用的检查变成一次报错加弹框。内容层失败始终是终局。
-/// `version` 只服务**会弹确认框**的缓存复用路径；安装交接副本传空串，是刻意的。
+/// [`verify_locked_installer`] 的唯一重试包装：仅对瞬态共享/锁定冲突重试（内容失败终局）。
+/// `version` 仅用于会弹确认框的缓存复用路径；交接副本传空串。
 pub(super) fn verify_installer_with_retry(
     path: std::path::PathBuf,
     version: &str,
@@ -179,12 +150,8 @@ fn should_retry_verify(failure: &VerifyFailure, attempt: u32) -> bool {
     }
 }
 
-/// 单源流式下载并加锁重验：创建写锁文件 → 流式抓取（边读边写）→ 降级只读锁
-/// → 对锁定句柄重算哈希 → 构造持锁体。
-/// 不变量：构造的唯一依据是锁定句柄的重算哈希，不按路径另开文件；失败路径尽力删
-/// 文件（残留由下次缓存哈希不匹配触发重下）。错误已带中文 `op`，调用方按
-/// [`FetchFileError`] 变体回落（Download 可回落代理，Local 直接返回，Cancelled
-/// 静默放弃），本函数自己产生的失败一律构造 `Local`。`should_continue` 用于逐块取消。
+/// 单源流式下载 → 降级只读共享锁 → 对锁定句柄重算哈希 → 构造 [`VerifiedInstaller`]。
+/// 失败时先释放锁再删除残留；`should_continue` 用于逐块取消。
 pub(super) fn fetch_verified_installer(
     temp_path: &std::path::Path,
     host: &str,
@@ -197,9 +164,7 @@ pub(super) fn fetch_verified_installer(
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::remove_file(temp_path);
-    // 创建争用重试：上一次删除若被杀软实时扫描挡下，数百毫秒后通常自行解除；
-    // 旧流程靠整包下载的数秒自然等待，新流程提前建文件，需显式等一次。
-    // 复用启动重试的等待时长，不新增时间常量。
+    // 瞬态删除争用重试一次（如杀软扫描刚写完的文件）。
     let mut write_lock = match create_locked_installer(temp_path) {
         Ok(f) => f,
         Err(e) => {
@@ -230,9 +195,7 @@ pub(super) fn fetch_verified_installer(
         let _ = std::fs::remove_file(temp_path);
         return Err(e);
     }
-    // 降级为只读共享锁：映像加载器以 FILE_SHARE_READ|FILE_SHARE_DELETE 打开，
-    // 不容纳并存句柄的写访问权，持写句柄启动必失败 32。必须先关写再开只读，
-    // 反向会因共享模式冲突开锁失败。
+    // 须先关写句柄再开只读锁（持写句柄启动必失败 32；反向开锁会共享冲突）。
     drop(write_lock);
     let mut file_lock = open_locked_installer(temp_path).map_err(|_| {
         let _ = std::fs::remove_file(temp_path);
@@ -305,11 +268,7 @@ pub(super) fn wait_main_instance_gone() {
     }
 }
 
-/// 重新拉起常驻主程序，以更新协调者自身的 exe 为目标。
-///
-/// 仅限检查路径（协调者就运行在主程序 exe 上）；安装交接副本必须用命令行载荷里的
-/// 安装路径（[`relaunch_main_app_at`]）——副本自身在临时目录，`current_exe()` 不是
-/// 主程序，拉起它等于把组件装进临时目录。
+/// 仅限检查协调者调用；交接副本须用 [`relaunch_main_app_at`]（自身位于临时目录）。
 pub(super) fn relaunch_main_app() {
     let exe = match std::env::current_exe() {
         Ok(path) => path,
@@ -321,12 +280,7 @@ pub(super) fn relaunch_main_app() {
     let _ = relaunch_main_app_at(&exe);
 }
 
-/// 以给定路径重新拉起常驻主程序（EXIT_MAIN 后安装未能继续，或安装器收场后确认
-/// 组件不在跑）。携带一次性参数推迟新进程的首个自动检查冷却周期。
-/// **失败必须留痕、并做有限次重试**：本函数是静默交接里唯一的兜底拉起点（`[Run]`
-/// 只在安装成功收尾时执行）。`ShellExecuteW` 返回值 ≤32 是它自己的 SE_ERR_* 码
-/// （不是 last-error，故原样记录）；重试覆盖「exe 刚写完被杀软占用」。
-/// 返回值只是「shell 是否接受了请求」（`>32`）：**不证明组件真的起来了**。
+/// 按给定路径重新拉起主程序（有限次重试）；返回 true 仅表示 `ShellExecuteW` 受理请求（>32），不证明进程已运行。
 pub(super) fn relaunch_main_app_at(exe: &std::path::Path) -> bool {
     let path_wide = os_to_wide(exe.as_os_str());
     let args_wide = to_wide(RELAUNCHED_BY_UPDATE_ARG);
@@ -360,12 +314,7 @@ pub(super) fn relaunch_main_app_at(exe: &std::path::Path) -> bool {
     }
 }
 
-/// 把安装交接移交给临时目录里的自身副本进程（模块头说明了为什么必须移交）。
-/// 副本身份：与协调者同一 exe，命令行带 [`UPDATE_INSTALL_ARG`]，在单例锁之前被拦截，
-/// 不会被误判为重复实例，也刻意不持有单例互斥量——否则安装器 `[Run]` 拉起的新实例
-/// 会被单例门挡掉。副本在启动安装器**之前**等待「协调者已退出」这一客观事实（PID +
-/// 创建时刻复核），不依赖 UAC 留出的秒级余量；等待有上界，异常滞留时照常移交。
-/// 失败语义：落盘或 spawn 最终失败时返回 `Err`，调用方必须按交接失败恢复主程序。
+/// 将自身复制到临时目录并以 `--update-install` re-exec 脱离，使原协调者可立即退出释放 exe 映像。
 pub(super) fn spawn_install_helper(verified: &VerifiedInstaller) -> std::io::Result<()> {
     let self_exe = std::env::current_exe()?;
     let helper_path = super::cache::get_update_helper_path();
@@ -415,8 +364,7 @@ pub(super) fn spawn_install_helper(verified: &VerifiedInstaller) -> std::io::Res
     }
 }
 
-/// 「文件被外部进程占用」类瞬态裸码的唯一判定位置（典型为杀软实时扫描刚写完的
-/// 文件）：交接路径与安装器启动面对同一码集，新增瞬态码只改这里。
+/// 瞬态文件占用裸码唯一判定处（供重验与安装器启动共用）。
 fn is_transient_code(code: u32) -> bool {
     code == ERROR_SHARING_VIOLATION.0 || code == ERROR_LOCK_VIOLATION.0
 }
@@ -426,12 +374,8 @@ fn is_transient_sharing_error(e: &std::io::Error) -> bool {
         .is_some_and(|code| is_transient_code(code as u32))
 }
 
-/// 启动安装器并等它收场，按「组件是否已在跑」的客观事实决定是否补拉起。
-/// 「谁负责拉起」由**客观事实**裁决：组件在不在跑（单例互斥量在不在），不由安装器退出码也不由
-/// `[Run]` 在静默模式下的语义裁决。退出码只用来省一次探测：非 0 时 `[Run]` 必然没执行（官方
-/// 退出码表），不必等；0 时才需要确认它在不在。
-/// `app_exe` 是补拉起目标：必须传命令行载荷里的主程序安装路径，绝不传 `current_exe()`（副本自身
-/// 在临时目录）。未收场的两种去向各弹一次中性提示，覆盖 UAC 取消与静默回滚；只留 debug.log 等于「点了『是』却什么都没发生」。
+/// 启动安装器并等待收场：退出码 0 时探测单例互斥量决定是否补拉起；非 0/未知时先补拉起再弹中性提示。
+/// `app_exe` 须为主程序安装路径（不可传副本 `current_exe()`）。
 pub(super) fn run_install_handoff(verified: VerifiedInstaller, app_exe: &std::path::Path) {
     match launch_installer(verified) {
         Ok(process) => {
@@ -485,11 +429,7 @@ pub(super) fn run_install_handoff(verified: VerifiedInstaller, app_exe: &std::pa
     }
 }
 
-/// 安装器未收场时给用户看的提示文案（纯函数，便于钉住措辞）。
-///
-/// 只陈述**可证明的事实与已做的动作**：「未跑完」由非 0 退出码证明（Inno 官方退出码
-/// 表），拉起一侧的依据只是 `ShellExecuteW` 是否接受请求。因此不写「已恢复成功」这类
-/// 断言——请求被接受也不等于组件真的起来了。
+/// 未收场提示文案：仅陈述可证明事实（退出码与是否已受理拉起），不写「已恢复成功」。
 fn settle_failure_message(exit_code: Option<u32>, relaunched: bool) -> String {
     let cause = match exit_code {
         Some(code) => format!("安装器未跑完（退出码 {code}）"),
@@ -502,11 +442,7 @@ fn settle_failure_message(exit_code: Option<u32>, relaunched: bool) -> String {
     }
 }
 
-/// 启动安装器，对「文件正被外部进程占用」类瞬态错误（典型为杀软实时扫描）做有限次
-/// 重试；只读锁保持到最后一次尝试结束后才释放，不与映像加载器冲突。
-///
-/// 只覆盖「启动」这一段：成功后返回进程句柄，等待收场由调用方进行，因此重试判据里
-/// 不含任何等待时长。
+/// 启动安装器（仅对瞬态占用重试）；启动后释放只读锁，不带进安装等待期。
 pub(super) fn launch_installer(
     verified: VerifiedInstaller,
 ) -> Result<InstallerProcess, InstallerLaunch> {
@@ -545,12 +481,9 @@ fn try_launch_installer(path: &std::path::Path) -> Result<InstallerProcess, Inst
         // 失败时抑制 Shell 自带错误框：重试期间会连弹多个标准错误框，且与子进程的
         // show_error 形成双重弹窗；统一由子进程报告错误码。
         fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,
-        // 刻意不给 lpVerb（用默认动词）。"runas" 会让安装器从第一条指令起就是提权态，
-        // SetupLdr 没有机会用原始凭据跑过代码，`[Run]` 的 `runasoriginaluser` 随之失效
-        // ——组件被管理员 token 拉起成 high IL，UIPI 切断它与 explorer 的全部窗口消息
-        // 交互（TaskbarCreated、WM_SETTINGCHANGE、--quit 的 PostMessageW），看门狗机制
-        // 整体失效。默认动词下 SetupLdr 先以原始凭据跑一段代码，`runasoriginaluser`
-        // 才真正生效。代价：UAC 取消改由「等进程退出 + 非 0 退出码」覆盖。
+        // 须用默认动词（禁 "runas"）："runas" 会让 SetupLdr 全程提权，使 [Run] 的
+        // runasoriginaluser 失效，组件被拉起成 high IL 并被 UIPI 切断与 explorer 的消息交互。
+        // UAC 取消因此改由「等待退出 + 非 0 退出码」覆盖。
         lpVerb: PCWSTR::null(),
         lpFile: PCWSTR(path_wide.as_ptr()),
         lpParameters: PCWSTR(params_wide.as_ptr()),

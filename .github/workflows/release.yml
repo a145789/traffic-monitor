@@ -4,8 +4,7 @@ on:
   push:
     tags:
       - "v*"
-  # 修复入口：默认 push-tag 路径不允许覆盖已存在的同名资产，一轮上传失败会在 release
-  # 上留下 draft + 部分资产，重跑必须先显式声明 repair 才能清理同名资产。
+  # 修复入口：默认不覆盖同名资产，仅 repair=true 时清理 draft 中的同名旧资产后重传。
   workflow_dispatch:
     inputs:
       repair:
@@ -31,12 +30,11 @@ jobs:
         shell: bash
         run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
 
-      # 三方一致校验：tag（GITHUB_REF_NAME 去 v 前缀）、Cargo.toml 版本、installer.iss 的 AppVersion
-      # 必须全等，否则说明“元数据宣称新版本、装进去仍是旧程序”，直接失败。
+      # 三方版本一致校验：tag / Cargo.toml / installer.iss 须全等。
       - name: Verify version consistency
         shell: bash
         env:
-          # 经 env 传入而非 ${{ }} 内插进脚本，避免 tag 特殊字符造成 script-injection。
+          # 通过 env 传参，避免 tag 特殊字符造成 script injection。
           VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
           CARGO_VER="$(grep -m1 -E '^version[[:space:]]*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
@@ -70,8 +68,7 @@ jobs:
         run: |
           $url = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe"
           $installer = "$env:TEMP\innosetup-7.1.0-x64.exe"
-          # 原料 pin：版本号 + SHA-256 双钉死；哈希不匹配即失败退出，不执行不可信安装包。
-          # 注意：下方产物侧 sha256sum（version.txt 生成）不算满足本条。
+          # 原料 pin：版本 + SHA-256 双固定，不匹配即失败。
           $expectedHash = "0362A383ED217D4C4239B5933866DD96D3EB2102737DA92F80F6057A4B40DF2F"
           Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
           $actualHash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash
@@ -116,7 +113,7 @@ jobs:
           if (-not (Test-Path $langDir)) {
             New-Item -ItemType Directory -Force -Path $langDir
           }
-          # 语言文件 pin 到 40 位 commit SHA（非 main 分支）：上游更新需手动改 SHA 并同步评审。
+          # 语言文件 pin 到 40 位 commit SHA。
           $url = "https://raw.githubusercontent.com/kira-96/Inno-Setup-Chinese-Simplified-Translation/1ff90acc4ed4aee82b1cda43253243deee3daed4/ChineseSimplified.isl"
           Invoke-WebRequest -Uri $url -OutFile (Join-Path $langDir "ChineseSimplified.isl") -UseBasicParsing
 
@@ -133,13 +130,8 @@ jobs:
           HASH=$(sha256sum "$INSTALLER" | cut -d' ' -f1 | tr 'a-z' 'A-Z')
           printf "%s\n%s\n" "$VERSION" "$HASH" > version.txt
 
-      # GitHub 原生 --generate-notes 只会列出两个 tag 之间 merge 的 PR；
-      # 直接 push 到 main 的提交会被吞掉，只剩 Full Changelog。
-      # 因此自行遍历 commits 生成 What's Changed：
-      #   - squash 合并的 PR（message 以 (#N) 结尾）-> PR 链接条目
-      #   - merge commit -> 取标题行 -> PR 链接条目
-      #   - 其余直接提交 -> commit 链接条目
-      #   - 过滤 release/docs/ci/test/chore 噪音（含 `docs(rfc):` 这类带 scope 的写法）
+      # 自生成 release notes（原生 --generate-notes 会漏直接 push 到 main 的提交），
+      # 过滤 release/docs/ci/test/chore（含带 scope 写法）。
       - name: Generate release notes
         shell: bash
         env:
@@ -183,10 +175,7 @@ jobs:
           echo "----- release_notes.md -----"
           cat release_notes.md
 
-      # 发布顺序：draft → 上传三个资产 → 校验 → publish。
-      # release 一旦创建就是 latest，而客户端读的是 releases/latest/download/version.txt；
-      # 先 publish 再传资产会留下「客户端已读到新版号、安装包还在传」的 404 窗口
-      # （gh release upload 是并发上传，资产顺序不构成原子性保证）。
+      # 顺序：draft → 上传三资产 → 校验 → publish，避免提前成为 latest 产生 404 窗口。
       - name: Create draft release
         shell: bash
         env:
@@ -207,9 +196,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.VERSION }}
-          # 用 github.event.inputs 而非 inputs：后者的上下文只在 workflow_dispatch /
-          # 可复用工作流里可用，push tag 触发时可能求值失败，而发布工作流不能挂在这一点上。
-          # push tag 触发时该属性不存在，按文档求值为空串，等同 false。
+          # 用 github.event.inputs：inputs 上下文在 push tag 触发时可能求值失败。
           REPAIR: ${{ github.event.inputs.repair }}
         run: |
           set -euo pipefail
@@ -221,8 +208,7 @@ jobs:
           )
 
           if [ "${REPAIR:-false}" = "true" ]; then
-            # 单独取变量：把命令替换写进 `[ ]` 会连 gh 的失败一起吞掉，把网络/鉴权故障
-            # 误报成「已 publish」；单独赋值时 set -e 会照常中止脚本。
+          # 单独赋值避免命令替换吞掉 gh 失败（set -e 生效）。
             DRAFT="$(gh release view "${TAG}" --json isDraft --jq '.isDraft')"
             # 已 publish 的 release 不允许 repair：删资产会让 latest 的下载链接短暂失效。
             if [ "${DRAFT}" != "true" ]; then
@@ -253,11 +239,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           INSTALLER="Output/TrafficMonitor-Setup-${VERSION}.exe"
 
-          # 三个资产必须都已落到 release 上，少一个就不许 publish：
-          # 否则 latest 的 version.txt 会让客户端读到新版本号却下不到安装包。
-          # 本步骤跑在 publish 之前，此时 release 还是 draft，所以这里刻意用 gh 而不是 gh api：
-          # REST 的 releases/tags/<tag> 端点看不到 draft（cli/cli 为此专门加了 GraphQL 回落），
-          # 而 gh release view/download 内部走的是带 draft 回落的 FetchRelease。
+          # 须使用 gh 而非 gh api releases/tags（REST 看不到 draft，gh 内部有 GraphQL 回落）。
           LIST="$(gh release view "${TAG}" --json assets --jq '.assets[].name' | sort)"
           for name in "traffic-monitor.exe" "TrafficMonitor-Setup-${VERSION}.exe" "version.txt"; do
             if ! printf '%s\n' "${LIST}" | grep -Fxq "${name}"; then
@@ -266,8 +248,7 @@ jobs:
             fi
           done
 
-          # 回读远端 version.txt（不信任本地刚写的那份）：首行必须等于三方一致的版本号，
-          # 哈希行必须等于本地安装包的实际哈希，证明上传后的内容就是本次构建的产物。
+          # 回读远端 version.txt 与本地安装包摘要核对。
           rm -rf verify_tmp && mkdir -p verify_tmp
           gh release download "${TAG}" -p version.txt -D verify_tmp
           REMOTE_VERSION="$(sed -n '1p' verify_tmp/version.txt | tr -d '\r')"
@@ -290,9 +271,6 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          # 拆两步而不是一条 `--draft=false --latest`：REST 文档写明「Drafts and prereleases cannot
-          # be set as latest」，而把两者合进同一个 PATCH 时服务端按哪个状态求值无法离线验证。
-          # 两步各自都落在文档化用法上（发布 draft 就是 `--draft=false` 的官方示例），
-          # 第二步执行时 release 已不是 draft，`--latest` 必然合法。
+          # 拆两步执行：REST 规定 draft 不能直接设为 latest。
           gh release edit "${TAG}" --draft=false
           gh release edit "${TAG}" --latest

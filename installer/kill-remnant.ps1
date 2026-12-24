@@ -1,22 +1,11 @@
-﻿# 安装器兜底强杀筛选器：installer.iss 的 ForceKillRemnant 在优雅退出等待后调用。
+﻿# 安装器兜底强杀筛选器（由 installer.iss::ForceKillRemnant 调用）。
+# 必须保存为 UTF-8 BOM：Windows PowerShell 5.1 无 BOM 时按 ANSI 解码中文。
 #
-# 本文件必须以 UTF-8 BOM 保存：安装器用 Windows PowerShell 5.1（powershell.exe）执行，
-# 无 BOM 时它按 ANSI 代码页解码本文件，中文会变成乱码（且可能吃掉引号）。
-#
-# 安装器以管理员身份运行，taskkill /F /PID 没有路径与会话边界，所以这里只终止
-# 同时满足三个必要条件的进程，任一条件取不到数据一律跳过（保守方向 = 少杀）：
-#   1. 可执行文件的完整路径等于 -Expected，即本次正在升级的那个安装目录；
-#   2. 进程所在会话等于安装器所在会话，挡掉异会话里同路径的实例；
-#   3. 命令行取得到（取不到身份的进程一律不碰）。
-# 命令行内容**不**参与筛选：旧版更新协调者（--check-update 子进程）不持有单例
-# 互斥量，却与主程序共用同一个 exe 映像——它若在复制阶段仍存活，安装器永远无法
-# 覆写主程序（v1.7.1→v1.7.2 升级失败的根因），必须一并清掉；新版协调者在把交接
-# 移交给临时副本后早已退出，本筛选器对它是空操作。
-# 与旧实现（按映像名 + 命令行排除）相比，误伤面从「全机器同名进程」收窄到
-# 「本次升级目标的同会话实例」。本脚本只做「少杀」不做跨会话清理：异会话残留退回
-# 安装器原生的「文件被占用」提示，属预期行为。
-# 刻意不启用 Set-StrictMode：缺属性在非严格模式下取 $null，会自然落入「不杀」，
-# 方向安全；严格模式会把可恢复的取数失败变成脚本级异常。
+# 仅终止同时满足三条件的进程（取数失败一律跳过，保守方向=少杀）：
+#   1. ExecutablePath -eq -Expected（本次升级目录）
+#   2. SessionId 等于安装器当前会话（不跨会话清理）
+#   3. CommandLine 非空（不过滤内容：旧版 --check-update 协调者不持互斥量但占用同一 exe）
+# 不启用 Set-StrictMode：缺属性取 $null 自然落入「不杀」。
 param(
     [Parameter(Mandatory = $true)][string]$Expected,
     [object[]]$Processes,
@@ -40,8 +29,7 @@ else {
         $candidates = @(Get-CimInstance Win32_Process -ErrorAction Stop)
     }
     catch {
-        # CIM 不可用（WMI 损坏、策略限制）时静默放弃：少杀是安全方向，
-        # 残留进程交由安装器原生文件占用提示处理。
+        # CIM 不可用时静默放弃（交由安装器原生文件占用提示）。
         Write-Output '筛选器：枚举进程失败，不终止任何进程。'
         exit 0
     }
@@ -58,9 +46,7 @@ if ($targets.Count -eq 0) {
     exit 0
 }
 
-# TOCTOU 取舍：路径与会话校验发生在 CIM 快照时刻，taskkill 发生在之后，存在毫秒级
-# PID 复用窗口。目标已收窄到单一路径，彻底闭合需要在脚本里 OpenProcess +
-# TerminateProcess（把句柄校验与终止合成一步），代价与复杂度不成比例，本次不做。
+# 已知取舍：CIM 快照与 taskkill 间存在毫秒级 PID 复用窗口，目标已收窄至单一路径。
 foreach ($target in $targets) {
     if ($DryRun) {
         Write-Output ('[演练] 将终止 PID {0}' -f $target.ProcessId)
@@ -74,11 +60,7 @@ if ($DryRun) {
     exit 0
 }
 
-# 强杀后自检：留出进程对象销毁时间（映像锁随对象销毁释放）再重新枚举一次，
-# 仍有匹配残留即以非零码退出——安装器的重试轮次以此退出码为唯一判定依据。
-# 单例互斥量在这里当不了完成信号：旧版更新协调者不持互斥量却占用着待覆写的
-# exe 映像，互斥量消失不代表可以开始复制。复查枚举失败同样按「未清干净」上报
-# （保守方向），交安装器重试；轮次耗尽仍有残留由安装器原生文件占用提示收场。
+# 强杀后等待 500ms 复查（映像锁随进程对象销毁释放）；仍有残留或复查失败则返回 1 供安装器重试。
 Start-Sleep -Milliseconds 500
 try {
     $remaining = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
