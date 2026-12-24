@@ -1,8 +1,13 @@
 [Setup]
 AppName=Traffic Monitor
+#ifndef AppVersionOverride
 AppVersion=1.8.1
+#else
+AppVersion={#AppVersionOverride}
+#endif
 AppPublisher=Traffic Monitor
-AppMutex=TrafficMonitor_Mutex_Instance
+; 不设置 AppMutex：Inno Setup 在启动初期（早于 ssInstall）校验 AppMutex，
+; 会阻断静默升级以及更新超时后的 ForceKillRemnant 兜底；进程退出统一由 ssInstall/usUninstall 管理。
 DefaultDirName={autopf}\Traffic Monitor
 DefaultGroupName=Traffic Monitor
 ; 须留在 AppVersion 之后：SetupSetting 只读已解析指令，倒序会产出 TrafficMonitor-Setup-.exe；
@@ -31,7 +36,7 @@ Name: "{group}\Uninstall Traffic Monitor"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Traffic Monitor"; Filename: "{app}\traffic-monitor.exe"; Tasks: desktopicon
 
 [Languages]
-Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "chinesesimp"; MessagesFile: "installer\ChineseSimplified.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"
@@ -64,18 +69,6 @@ begin
     WizardForm.StatusLabel.Caption := Msg;
 end;
 
-procedure RequestGracefulExit;
-var
-  ExePath: String;
-  ResultCode: Integer;
-begin
-  ExePath := ExpandConstant('{app}\traffic-monitor.exe');
-  if not FileExists(ExePath) then
-    Exit;
-  SetInstallStatus('正在等待旧版本退出…');
-  Exec(ExePath, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-end;
-
 procedure WaitForSingleInstanceGone(TimeoutMs: Integer);
 var
   Elapsed: Integer;
@@ -90,23 +83,48 @@ begin
   end;
 end;
 
+procedure GracefulStopApp(UpdateStatus: Boolean);
+var
+  ExePath: String;
+  ResultCode: Integer;
+begin
+  ExePath := ExpandConstant('{app}\traffic-monitor.exe');
+  if not FileExists(ExePath) then
+    Exit;
+  if UpdateStatus then
+    SetInstallStatus('正在等待旧版本退出…');
+  Exec(ExePath, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  WaitForSingleInstanceGone(GracefulWaitTimeoutMs);
+end;
+
 // 不用 /T 树杀，避免连带子进程；参数经 -File 传递避免多层转义。
 // 以脚本退出码（强杀后复查无残留为 0）判定完成；耗尽仍非零交由安装器原生文件占用提示。
 procedure ForceKillRemnant;
 var
   Attempt: Integer;
   ResultCode: Integer;
-  KillCmd: String;
+  ExePath: String;
+  PsExe: String;
+  PsArgs: String;
 begin
+  ExePath := ExpandConstant('{app}\traffic-monitor.exe');
+  if not FileExists(ExePath) then
+    Exit;
   ExtractTemporaryFile(KillRemnantScript);
-  KillCmd :=
-    '/C powershell -NoProfile -ExecutionPolicy Bypass -File "' +
-    ExpandConstant('{tmp}\' + KillRemnantScript) + '" -Expected ' +
-    AddQuotes(ExpandConstant('{app}\traffic-monitor.exe'));
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PsExe) then
+    PsExe := 'powershell.exe';
+  PsArgs :=
+    '-NoProfile -ExecutionPolicy Bypass -File ' +
+    AddQuotes(ExpandConstant('{tmp}\' + KillRemnantScript)) + ' -Expected ' +
+    AddQuotes(ExePath);
   for Attempt := 1 to ForceKillMaxAttempts do
   begin
-    SetInstallStatus('旧版本无响应，正在结束残留进程…');
-    Exec(ExpandConstant('{cmd}'), KillCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if Attempt = 1 then
+      SetInstallStatus('正在检查残留进程…')
+    else
+      SetInstallStatus('旧版本无响应，正在结束残留进程…');
+    Exec(PsExe, PsArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     if ResultCode = 0 then
       Exit;
   end;
@@ -117,8 +135,14 @@ begin
   // 仅在进入实际覆写前终止旧实例，此前取消不会影响运行中实例。
   if CurStep = ssInstall then
   begin
-    RequestGracefulExit;
-    WaitForSingleInstanceGone(GracefulWaitTimeoutMs);
+    GracefulStopApp(True);
     ForceKillRemnant;
   end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  // 卸载前请求优雅退出（卸载器无 WizardForm/临时脚本提取上下文，故不改状态文案也不调用 ForceKillRemnant）。
+  if CurUninstallStep = usUninstall then
+    GracefulStopApp(False);
 end;
