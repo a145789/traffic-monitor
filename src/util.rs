@@ -9,10 +9,11 @@ use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY
 use windows::Win32::System::Power::HPOWERNOTIFY;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW, OpenMutexW,
-    OpenProcess, OpenProcessToken, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-    PROCESS_QUERY_LIMITED_INFORMATION, ProcessMemoryPriority, ProcessPowerThrottling,
-    SYNCHRONIZATION_SYNCHRONIZE, SetProcessInformation, SetProcessWorkingSetSize,
+    OpenProcess, OpenProcessToken, PROCESS_INFORMATION_CLASS,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, ProcessMemoryPriority,
+    ProcessPowerThrottling, SYNCHRONIZATION_SYNCHRONIZE, SetProcessInformation,
+    SetProcessWorkingSetSize,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MESSAGEBOX_RESULT,
@@ -79,17 +80,8 @@ pub fn win32_error_code(err: &windows::core::Error) -> u32 {
 
 /// 读当前进程令牌提权标志；查询失败返回 `None`（调用方须保守处理，勿等同 `Some(false)`）。
 pub fn current_process_is_elevated() -> Option<bool> {
-    // SAFETY: GetCurrentProcess 返回当前进程伪句柄，不需关闭；token 句柄成功取得后
-    // 在本函数内关闭一次。
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return None;
-        }
-        let elevated = token_is_elevated(token);
-        let _ = CloseHandle(token);
-        elevated
-    }
+    // SAFETY: GetCurrentProcess 返回当前进程伪句柄，不需关闭。
+    process_token_is_elevated(unsafe { GetCurrentProcess() })
 }
 
 /// 读窗口所属进程提权标志（仅申请 `PROCESS_QUERY_LIMITED_INFORMATION` + `TOKEN_QUERY`）。
@@ -103,32 +95,29 @@ pub fn window_process_is_elevated(hwnd: HWND) -> Option<bool> {
     if pid == 0 {
         return None;
     }
-    // SAFETY: OpenProcess 只请求查询权限、不继承句柄；进程句柄与令牌句柄各关闭一次，
-    // 且都只在本函数内使用。
+    // SAFETY: OpenProcess 只请求查询权限、不继承句柄；进程句柄只在本函数内使用并关闭一次。
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let elevated = process_token_is_elevated(process);
+    // SAFETY: process 由紧邻的 OpenProcess 成功返回，仅关闭一次。
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut token = HANDLE::default();
-        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok();
-        let elevated = if opened {
-            token_is_elevated(token)
-        } else {
-            None
-        };
-        if opened {
-            let _ = CloseHandle(token);
-        }
         let _ = CloseHandle(process);
-        elevated
     }
+    elevated
 }
 
-fn token_is_elevated(token: HANDLE) -> Option<bool> {
+/// 读进程令牌提权标志；token 句柄成功取得后在本函数内关闭一次。
+fn process_token_is_elevated(process: HANDLE) -> Option<bool> {
+    let mut token = HANDLE::default();
+    // SAFETY: process 是调用方持有的有效进程句柄（或当前进程伪句柄）；token 为本地输出参数。
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.is_err() {
+        return None;
+    }
     let mut info = TOKEN_ELEVATION::default();
     let mut returned = 0u32;
     // SAFETY: info 为本地 TOKEN_ELEVATION，长度按 `size_of` 原样给出，GetTokenInformation
-    // 同步写入且不超过该长度；returned 为本地 u32。token 的有效性由调用方保证
-    // （它来自成功的 OpenProcessToken，且在本函数返回前不被关闭）。
-    unsafe {
+    // 同步写入且不超过该长度；returned 为本地 u32。token 来自成功的 OpenProcessToken，
+    // 在本次查询返回前保持有效，查询结束后才关闭。
+    let queried = unsafe {
         GetTokenInformation(
             token,
             TokenElevation,
@@ -136,9 +125,13 @@ fn token_is_elevated(token: HANDLE) -> Option<bool> {
             std::mem::size_of::<TOKEN_ELEVATION>() as u32,
             &mut returned,
         )
-        .ok()?;
+        .is_ok()
+    };
+    // SAFETY: token 由上方紧邻的 OpenProcessToken 成功返回，仅关闭一次。
+    unsafe {
+        let _ = CloseHandle(token);
     }
-    Some(info.TokenIsElevated != 0)
+    queried.then_some(info.TokenIsElevated != 0)
 }
 
 /// 全项目唯一 `CreateMutexW` 入口：命中已存在时 API 返回 `Ok` 且带外 `GetLastError == ERROR_ALREADY_EXISTS`。
@@ -190,9 +183,14 @@ pub fn main_instance_exists() -> bool {
 
 /// 轮询等待单例互斥量出现；超时参数由调用方按判错代价传入。
 pub fn wait_main_instance_appear(timeout_ms: u64, poll_interval_ms: u64) -> bool {
+    poll_until(timeout_ms, poll_interval_ms, main_instance_exists)
+}
+
+/// 轮询直至 `probe` 返回 true 或到达超时时刻；超时返回 false。
+pub fn poll_until(timeout_ms: u64, poll_interval_ms: u64, mut probe: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     loop {
-        if main_instance_exists() {
+        if probe() {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -202,82 +200,61 @@ pub fn wait_main_instance_appear(timeout_ms: u64, poll_interval_ms: u64) -> bool
     }
 }
 
-/// `HWND` 的原子存储：「0 为空位」约定与内存序配对收口一处。
-///
-/// - `store`/`clear`（Release）：发布新句柄 / 无条件归零（缓存失效）。
-/// - `load`（Acquire）：0 映射为 `None`；不做 `IsWindow` 校验，有效性由调用方查询。
-/// - `take`（AcqRel `swap(0)`）：取走语义，重建/注销路径专用；误用会清零丢句柄。
-pub struct AtomicHwnd(std::sync::atomic::AtomicIsize);
+/// 「0 即空位」的原子句柄槽；内存序契约：`store`/`clear` Release，`load` Acquire，
+/// `take` 为 `swap(0)` AcqRel。`load` 不做 `IsWindow` 校验，有效性由调用方查询；
+/// `take` 会清零，重建/注销路径专用。
+macro_rules! atomic_handle {
+    ($(#[$meta:meta])* $name:ident, $ty:ty, $to_raw:expr, $from_raw:expr) => {
+        $(#[$meta])*
+        pub struct $name(std::sync::atomic::AtomicIsize);
+
+        impl $name {
+            pub const fn new() -> Self {
+                Self(std::sync::atomic::AtomicIsize::new(0))
+            }
+
+            pub fn store(&self, handle: $ty) {
+                let to_raw: fn($ty) -> isize = $to_raw;
+                self.0.store(to_raw(handle), std::sync::atomic::Ordering::Release);
+            }
+
+            pub fn load(&self) -> Option<$ty> {
+                let from_raw: fn(isize) -> $ty = $from_raw;
+                let raw = self.0.load(std::sync::atomic::Ordering::Acquire);
+                (raw != 0).then(|| from_raw(raw))
+            }
+
+            pub fn take(&self) -> Option<$ty> {
+                let from_raw: fn(isize) -> $ty = $from_raw;
+                let raw = self.0.swap(0, std::sync::atomic::Ordering::AcqRel);
+                (raw != 0).then(|| from_raw(raw))
+            }
+
+        }
+    };
+}
+
+atomic_handle!(
+    /// `HWND` 的原子存储（`0` 为空位）。
+    AtomicHwnd,
+    HWND,
+    |handle| handle.0 as isize,
+    |raw| HWND(raw as *mut std::ffi::c_void)
+);
 
 impl AtomicHwnd {
-    pub const fn new() -> Self {
-        Self(std::sync::atomic::AtomicIsize::new(0))
-    }
-
-    pub fn store(&self, hwnd: HWND) {
-        self.0
-            .store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
-    }
-
-    pub fn load(&self) -> Option<HWND> {
-        let raw = self.0.load(std::sync::atomic::Ordering::Acquire);
-        if raw == 0 {
-            None
-        } else {
-            Some(HWND(raw as *mut std::ffi::c_void))
-        }
-    }
-
-    pub fn take(&self) -> Option<HWND> {
-        let raw = self.0.swap(0, std::sync::atomic::Ordering::AcqRel);
-        if raw == 0 {
-            None
-        } else {
-            Some(HWND(raw as *mut std::ffi::c_void))
-        }
-    }
-
     pub fn clear(&self) {
         self.0.store(0, std::sync::atomic::Ordering::Release);
     }
-
-    #[cfg(test)]
-    pub fn store_raw(&self, raw: isize) {
-        self.0.store(raw, std::sync::atomic::Ordering::Release);
-    }
 }
 
-/// `HPOWERNOTIFY` 的原子存储：与 [`AtomicHwnd`] 同构单列。
-/// 内存序契约一致（`store`/`clear` 用 Release，`load` 用 Acquire，`take` 用 AcqRel）。
-pub struct AtomicPowerNotify(std::sync::atomic::AtomicIsize);
-
-impl AtomicPowerNotify {
-    pub const fn new() -> Self {
-        Self(std::sync::atomic::AtomicIsize::new(0))
-    }
-
-    pub fn store(&self, handle: HPOWERNOTIFY) {
-        self.0.store(handle.0, std::sync::atomic::Ordering::Release);
-    }
-
-    pub fn load(&self) -> Option<HPOWERNOTIFY> {
-        let raw = self.0.load(std::sync::atomic::Ordering::Acquire);
-        if raw == 0 {
-            None
-        } else {
-            Some(HPOWERNOTIFY(raw))
-        }
-    }
-
-    pub fn take(&self) -> Option<HPOWERNOTIFY> {
-        let raw = self.0.swap(0, std::sync::atomic::Ordering::AcqRel);
-        if raw == 0 {
-            None
-        } else {
-            Some(HPOWERNOTIFY(raw))
-        }
-    }
-}
+atomic_handle!(
+    /// `HPOWERNOTIFY` 的原子存储（`0` 为空位）。
+    AtomicPowerNotify,
+    HPOWERNOTIFY,
+    |handle| handle.0,
+    |raw| HPOWERNOTIFY(raw)
+);
 
 pub fn module_instance() -> Result<windows::Win32::Foundation::HINSTANCE, String> {
     // SAFETY: GetModuleHandleW(None) 查询当前进程模块，无指针参数。
@@ -308,41 +285,47 @@ pub fn show_info(msg: &str) {
     message_box(msg, MB_OK | MB_ICONINFORMATION);
 }
 
-/// 仅降内存优先级（不影响 CPU 调度，常驻主进程可用；子进程会继承）。
-pub fn set_low_memory_priority() {
-    // SAFETY: MEMORY_PRIORITY_INFORMATION 为 Win32 API 要求的固定布局，
-    // 指针只在同步调用期间有效；当前进程伪句柄无需关闭。
+/// # Safety
+/// `T` 的内存布局与尺寸必须严格匹配 `class` 对应的 Win32 进程信息结构体。
+unsafe fn set_process_information<T>(class: PROCESS_INFORMATION_CLASS, info: &T) {
+    // SAFETY: 调用方保证 T 与 class 布局匹配；info 为本地引用，仅在本次同步调用期间读取；
+    // 当前进程伪句柄无需关闭。
     unsafe {
-        let memory = MEMORY_PRIORITY_INFORMATION {
-            MemoryPriority: MEMORY_PRIORITY_LOW,
-        };
         let _ = SetProcessInformation(
             GetCurrentProcess(),
+            class,
+            std::ptr::from_ref(info).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<T>() as u32,
+        );
+    }
+}
+
+/// 仅降内存优先级（不影响 CPU 调度，常驻主进程可用；子进程会继承）。
+pub fn set_low_memory_priority() {
+    // SAFETY: `ProcessMemoryPriority` 对应 `MEMORY_PRIORITY_INFORMATION`。
+    unsafe {
+        set_process_information(
             ProcessMemoryPriority,
-            &memory as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+            &MEMORY_PRIORITY_INFORMATION {
+                MemoryPriority: MEMORY_PRIORITY_LOW,
+            },
         );
     }
 }
 
 /// 标记为后台低优先级（EcoQoS + 低内存优先级）；仅用于 `--check-update` / `--update-install` 子进程。
 pub fn configure_background_process() {
-    // SAFETY: PROCESS_POWER_THROTTLING_STATE 为 Win32 API 要求的固定布局，
-    // 指针只在同步调用期间有效；当前进程伪句柄无需关闭。
+    // SAFETY: `ProcessPowerThrottling` 对应 `PROCESS_POWER_THROTTLING_STATE`。
     unsafe {
-        let power = PROCESS_POWER_THROTTLING_STATE {
-            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        };
-        let _ = SetProcessInformation(
-            GetCurrentProcess(),
+        set_process_information(
             ProcessPowerThrottling,
-            &power as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            &PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            },
         );
     }
-
     set_low_memory_priority();
 }
 
@@ -382,9 +365,7 @@ pub fn debug_log_enabled() -> bool {
 }
 
 pub fn refresh_debug_log_flag() {
-    let on = reg_read_dword(REG_PATH_APP, REG_VALUE_DEBUG_LOG)
-        .map(|v| v != 0)
-        .unwrap_or(false);
+    let on = reg_read_dword(REG_PATH_APP, REG_VALUE_DEBUG_LOG).is_some_and(|v| v != 0);
     DEBUG_LOG_ENABLED.store(on, Ordering::Relaxed);
     DEBUG_LOG_CONSEC_FAILURES.store(0, Ordering::Relaxed);
 }

@@ -3,7 +3,6 @@
 
 use std::os::windows::process::CommandExt;
 use std::process::Stdio;
-use std::time::Instant;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION,
     ERROR_SHARING_VIOLATION, HANDLE, WAIT_OBJECT_0,
@@ -25,8 +24,8 @@ use crate::config::{
     RELAUNCHED_BY_UPDATE_ARG, UPDATE_INSTALL_ARG,
 };
 use crate::util::{
-    log_event, os_to_wide, show_error, to_wide, wait_main_instance_appear, win32_code_from_hresult,
-    win32_error_code,
+    log_event, os_to_wide, poll_until, show_error, to_wide, wait_main_instance_appear,
+    win32_code_from_hresult, win32_error_code,
 };
 
 use super::cache::{create_locked_installer, open_locked_installer};
@@ -82,35 +81,54 @@ impl Drop for InstallerProcess {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum InstallerLaunch {
     Cancelled,
-    Failed(u32),
-    /// 无裸 Win32 码的失败（只记日志，恢复处置同 `Failed`，见 `run_install_handoff`）。
-    FailedWithoutCode,
+    /// `Some(code)` 带裸 Win32 码（弹框）；`None` 无码可报（只记日志，恢复处置相同）。
+    Failed(Option<u32>),
 }
 
-/// 锁定句柄重验失败归因：区分瞬态打开失败（可重试）与内容层失败（终局）。
-enum VerifyFailure {
-    /// 打开失败（内容尚未读到）：`io::Error` 自带裸码，交调用方判是否值得重试。
-    Open(std::io::Error),
-    /// 内容层失败：读哈希出错，或哈希与期望值不符。
-    Content,
+/// 有限次退避重试：`attempt` 从 1 计数（当前失败是第几次失败），返回最后一次结果。
+fn retry_with_delay<T, E>(
+    mut op: impl FnMut() -> Result<T, E>,
+    mut should_retry: impl FnMut(&E, u32) -> bool,
+    mut before_retry: impl FnMut(&E),
+) -> Result<T, E> {
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(failure) => {
+                if !should_retry(&failure, attempt) {
+                    return Err(failure);
+                }
+                before_retry(&failure);
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(
+                    INSTALLER_LAUNCH_RETRY_DELAY_MS,
+                ));
+            }
+        }
+    }
 }
 
 /// 打开只读共享锁并重算哈希；一致才构造 [`VerifiedInstaller`]。
+/// 打开失败保留 `io::Error` 裸码供重试判据；哈希读取失败/不符统一为 `InvalidData`（终局）。
 fn verify_locked_installer(
-    path: std::path::PathBuf,
+    path: &std::path::Path,
     version: &str,
     expected_hash_hex: &str,
-) -> Result<VerifiedInstaller, VerifyFailure> {
-    let mut file_lock = open_locked_installer(&path).map_err(VerifyFailure::Open)?;
-    let existing_hash =
-        compute_sha256_hex_locked(&mut file_lock).map_err(|_| VerifyFailure::Content)?;
+) -> std::io::Result<VerifiedInstaller> {
+    let mut file_lock = open_locked_installer(path)?;
+    let existing_hash = compute_sha256_hex_locked(&mut file_lock)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     if existing_hash.to_uppercase() != expected_hash_hex {
-        return Err(VerifyFailure::Content);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "安装包哈希不符",
+        ));
     }
     Ok(VerifiedInstaller {
         version: version.to_string(),
         expected_hash_hex: expected_hash_hex.to_string(),
-        path,
+        path: path.to_path_buf(),
         _file_lock: file_lock,
     })
 }
@@ -122,32 +140,16 @@ pub(super) fn verify_installer_with_retry(
     version: &str,
     expected_hash_hex: &str,
 ) -> Option<VerifiedInstaller> {
-    let mut attempt = 1;
-    loop {
-        let failure = match verify_locked_installer(path.clone(), version, expected_hash_hex) {
-            Ok(verified) => return Some(verified),
-            Err(failure) => failure,
-        };
-        if !should_retry_verify(&failure, attempt) {
-            return None;
-        }
-        if let VerifyFailure::Open(e) = &failure {
-            log_event!("安装包重验打开失败 ({e})，重试");
-        }
-        attempt += 1;
-        std::thread::sleep(std::time::Duration::from_millis(
-            INSTALLER_LAUNCH_RETRY_DELAY_MS,
-        ));
-    }
+    retry_with_delay(
+        || verify_locked_installer(&path, version, expected_hash_hex),
+        should_retry_verify,
+        |e| log_event!("安装包重验打开失败 ({e})，重试"),
+    )
+    .ok()
 }
 
-fn should_retry_verify(failure: &VerifyFailure, attempt: u32) -> bool {
-    match failure {
-        VerifyFailure::Content => false,
-        VerifyFailure::Open(e) => {
-            is_transient_sharing_error(e) && attempt < INSTALLER_LAUNCH_MAX_ATTEMPTS
-        }
-    }
+fn should_retry_verify(e: &std::io::Error, attempt: u32) -> bool {
+    is_transient_sharing_error(e) && attempt < INSTALLER_LAUNCH_MAX_ATTEMPTS
 }
 
 /// 单源流式下载 → 降级只读共享锁 → 对锁定句柄重算哈希 → 构造 [`VerifiedInstaller`]。
@@ -160,29 +162,17 @@ pub(super) fn fetch_verified_installer(
     version: &str,
     should_continue: &impl Fn() -> bool,
 ) -> Result<VerifiedInstaller, FetchFileError> {
-    if let Some(parent) = temp_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::remove_file(temp_path);
-    // 瞬态删除争用重试一次（如杀软扫描刚写完的文件）。
-    let mut write_lock = match create_locked_installer(temp_path) {
-        Ok(f) => f,
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(FetchFileError::Local("创建安装包文件失败".to_string()));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(
-                INSTALLER_LAUNCH_RETRY_DELAY_MS,
-            ));
+    let _ = temp_path.parent().map(std::fs::create_dir_all);
+    // 瞬态删除争用重试一次（如杀软扫描刚写完的文件）：每次尝试前先清残留。
+    let mut write_lock = retry_with_delay(
+        || {
             let _ = std::fs::remove_file(temp_path);
-            match create_locked_installer(temp_path) {
-                Ok(f) => f,
-                Err(_) => {
-                    return Err(FetchFileError::Local("创建安装包文件失败".to_string()));
-                }
-            }
-        }
-    };
+            create_locked_installer(temp_path)
+        },
+        |e, attempt| e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 1,
+        |_| {},
+    )
+    .map_err(|_| FetchFileError::Local("创建安装包文件失败".to_string()))?;
     if let Err(e) = fetch_to_file(
         host,
         url_path,
@@ -197,33 +187,30 @@ pub(super) fn fetch_verified_installer(
     }
     // 须先关写句柄再开只读锁（持写句柄启动必失败 32；反向开锁会共享冲突）。
     drop(write_lock);
-    let mut file_lock = open_locked_installer(temp_path).map_err(|_| {
-        let _ = std::fs::remove_file(temp_path);
-        FetchFileError::Local("锁定已下载的安装包失败".to_string())
-    })?;
-    // 对已锁定句柄重算哈希：关写到开读之间的无锁窗口若被篡改，在此现形。
-    let verified_hash = match compute_sha256_hex_locked(&mut file_lock) {
-        Ok(h) => h,
-        Err(e) => {
-            drop(file_lock);
-            let _ = std::fs::remove_file(temp_path);
-            return Err(FetchFileError::Local(format!("计算安装包哈希失败: {e}")));
+    let outcome = (|| -> Result<VerifiedInstaller, FetchFileError> {
+        let mut file_lock = open_locked_installer(temp_path)
+            .map_err(|_| FetchFileError::Local("锁定已下载的安装包失败".to_string()))?;
+        // 对已锁定句柄重算哈希：关写到开读之间的无锁窗口若被篡改，在此现形。
+        let verified_hash = compute_sha256_hex_locked(&mut file_lock)
+            .map_err(|e| FetchFileError::Local(format!("计算安装包哈希失败: {e}")))?;
+        if verified_hash.to_uppercase() != expected_hash_hex {
+            return Err(FetchFileError::Local(format!(
+                "安装包校验失败 (预期: {}, 实际: {})",
+                expected_hash_hex, verified_hash
+            )));
         }
-    };
-    if verified_hash.to_uppercase() != expected_hash_hex {
-        drop(file_lock);
+        Ok(VerifiedInstaller {
+            version: version.to_string(),
+            expected_hash_hex: expected_hash_hex.to_string(),
+            path: temp_path.to_path_buf(),
+            _file_lock: file_lock,
+        })
+    })();
+    // 失败时锁已随闭包返回释放，再删残留。
+    if outcome.is_err() {
         let _ = std::fs::remove_file(temp_path);
-        return Err(FetchFileError::Local(format!(
-            "安装包校验失败 (预期: {}, 实际: {})",
-            expected_hash_hex, verified_hash
-        )));
     }
-    Ok(VerifiedInstaller {
-        version: version.to_string(),
-        expected_hash_hex: expected_hash_hex.to_string(),
-        path: temp_path.to_path_buf(),
-        _file_lock: file_lock,
-    })
+    outcome
 }
 
 /// 轮询单实例互斥量直至其消失（主进程完全退出），超时则放行交由安装器 taskkill 兜底。
@@ -232,50 +219,51 @@ pub(super) fn fetch_verified_installer(
 /// main() 单例锁创建前即被拦截，自身绝不持有该互斥量。
 pub(super) fn wait_main_instance_gone() {
     let name = to_wide(crate::config::MUTEX_NAME);
-    let deadline =
-        Instant::now() + std::time::Duration::from_millis(u64::from(MAIN_EXIT_WAIT_TIMEOUT_MS));
     let mut logged_probe_error = false;
 
-    loop {
-        // SAFETY: name 以 NUL 结尾；句柄仅用于存在性探测，立即关闭。
-        // 最小权限：SYNCHRONIZE 只够打开既有互斥量做存在性探测；
-        // 主进程提权运行时低完整性子进程只会拿到 ACCESS_DENIED 而非「已消失」。
-        match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
-            Err(e) => {
-                if win32_code_from_hresult(e.code().0 as u32) == Some(ERROR_FILE_NOT_FOUND.0) {
-                    return;
+    let gone = poll_until(
+        u64::from(MAIN_EXIT_WAIT_TIMEOUT_MS),
+        MAIN_EXIT_POLL_INTERVAL_MS,
+        || {
+            // SAFETY: name 以 NUL 结尾；句柄仅用于存在性探测，立即关闭。
+            // 最小权限：SYNCHRONIZE 只够打开既有互斥量做存在性探测；
+            // 主进程提权运行时低完整性子进程只会拿到 ACCESS_DENIED 而非「已消失」。
+            match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
+                Err(e) => {
+                    if win32_code_from_hresult(e.code().0 as u32) == Some(ERROR_FILE_NOT_FOUND.0) {
+                        return true;
+                    }
+                    // 其余错误（含 ACCESS_DENIED）保守按「互斥量仍存在」继续等待，
+                    // 超时后交安装器 taskkill 兜底；只记首条，避免 50ms 轮询刷屏。
+                    if !logged_probe_error {
+                        logged_probe_error = true;
+                        log_event!(
+                            "等待主进程退出: 互斥量仍存在或无权打开 (0x{:08X})，继续等待",
+                            win32_error_code(&e)
+                        );
+                    }
+                    false
                 }
-                // 其余错误（含 ACCESS_DENIED）保守按「互斥量仍存在」继续等待，
-                // 超时后交安装器 taskkill 兜底；只记首条，避免 50ms 轮询刷屏。
-                if !logged_probe_error {
-                    logged_probe_error = true;
-                    log_event!(
-                        "等待主进程退出: 互斥量仍存在或无权打开 (0x{:08X})，继续等待",
-                        win32_error_code(&e)
-                    );
+                Ok(handle) => {
+                    // SAFETY: handle 由紧邻的 OpenMutexW 成功返回，仅用于探测并立即关闭一次。
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    false
                 }
             }
-            Ok(handle) => unsafe {
-                let _ = CloseHandle(handle);
-            },
-        }
-
-        if Instant::now() >= deadline {
-            log_event!("等待主进程退出超时，交安装器兜底");
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(MAIN_EXIT_POLL_INTERVAL_MS));
+        },
+    );
+    if !gone {
+        log_event!("等待主进程退出超时，交安装器兜底");
     }
 }
 
 /// 仅限检查协调者调用；交接副本须用 [`relaunch_main_app_at`]（自身位于临时目录）。
 pub(super) fn relaunch_main_app() {
-    let exe = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(_) => {
-            log_event!("重新拉起主程序失败: 无法获取自身路径");
-            return;
-        }
+    let Ok(exe) = std::env::current_exe() else {
+        log_event!("重新拉起主程序失败: 无法获取自身路径");
+        return;
     };
     let _ = relaunch_main_app_at(&exe);
 }
@@ -284,48 +272,40 @@ pub(super) fn relaunch_main_app() {
 pub(super) fn relaunch_main_app_at(exe: &std::path::Path) -> bool {
     let path_wide = os_to_wide(exe.as_os_str());
     let args_wide = to_wide(RELAUNCHED_BY_UPDATE_ARG);
-    let mut attempt = 1;
-    loop {
-        // SAFETY: 两个缓冲均含尾 NUL，ShellExecuteW 同步返回前存活。
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(path_wide.as_ptr()),
-                PCWSTR(args_wide.as_ptr()),
-                None,
-                SW_SHOWNORMAL,
-            )
-        };
-        if result.0 as isize > 32 {
-            return true;
-        }
-        if attempt >= INSTALLER_LAUNCH_MAX_ATTEMPTS {
-            log_event!(
-                "重新拉起主程序失败: ShellExecuteW 返回 {}（组件不会自动回来）",
-                result.0 as isize
-            );
-            return false;
-        }
-        attempt += 1;
-        std::thread::sleep(std::time::Duration::from_millis(
-            INSTALLER_LAUNCH_RETRY_DELAY_MS,
-        ));
+    let launched = retry_with_delay(
+        || {
+            // SAFETY: 两个缓冲均含尾 NUL，ShellExecuteW 同步返回前存活。
+            let code = unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(path_wide.as_ptr()),
+                    PCWSTR(args_wide.as_ptr()),
+                    None,
+                    SW_SHOWNORMAL,
+                )
+            }
+            .0 as isize;
+            if code > 32 { Ok(()) } else { Err(code) }
+        },
+        |_, attempt| attempt < INSTALLER_LAUNCH_MAX_ATTEMPTS,
+        |_| {},
+    );
+    if let Err(code) = launched {
+        log_event!("重新拉起主程序失败: ShellExecuteW 返回 {code}（组件不会自动回来）");
     }
+    launched.is_ok()
 }
 
 /// 将自身复制到临时目录并以 `--update-install` re-exec 脱离，使原协调者可立即退出释放 exe 映像。
 pub(super) fn spawn_install_helper(verified: &VerifiedInstaller) -> std::io::Result<()> {
     let self_exe = std::env::current_exe()?;
     let helper_path = super::cache::get_update_helper_path();
-    if let Some(parent) = helper_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = helper_path.parent().map(std::fs::create_dir_all);
 
     let mut command = std::process::Command::new(&helper_path);
     command
-        .arg(UPDATE_INSTALL_ARG)
-        .arg(INSTALLER_PATH_ARG)
+        .args([UPDATE_INSTALL_ARG, INSTALLER_PATH_ARG])
         .arg(&verified.path)
         .arg(INSTALLER_HASH_ARG)
         .arg(&verified.expected_hash_hex)
@@ -343,25 +323,16 @@ pub(super) fn spawn_install_helper(verified: &VerifiedInstaller) -> std::io::Res
     // 落盘与 spawn 收进同一个重试回路：删残留 → 复制 → spawn 任一步撞上瞬态占用
     // 都整段重来（复制成功而 spawn 失败时副本未被映射成映像，可安全删除重写）。
     // Child 句柄即刻丢弃即「脱离」：std 的 Child Drop 不终止进程。
-    let mut attempt = 1;
-    loop {
-        // 上一次交接的残留副本先删（副本进程已退出时才删得掉；删不掉则复制同样
-        // 失败，交给本回路下一轮）。复制本身会整体覆写目标。
-        let _ = std::fs::remove_file(&helper_path);
-        let outcome = std::fs::copy(&self_exe, &helper_path).and_then(|_| command.spawn());
-        match outcome {
-            Ok(_child) => return Ok(()),
-            Err(e) => {
-                if !is_transient_sharing_error(&e) || attempt >= INSTALLER_LAUNCH_MAX_ATTEMPTS {
-                    return Err(e);
-                }
-            }
-        }
-        attempt += 1;
-        std::thread::sleep(std::time::Duration::from_millis(
-            INSTALLER_LAUNCH_RETRY_DELAY_MS,
-        ));
-    }
+    retry_with_delay(
+        || {
+            // 上一次交接的残留副本先删（副本进程已退出时才删得掉；删不掉则复制同样
+            // 失败，交给本回路下一轮）。复制本身会整体覆写目标。
+            let _ = std::fs::remove_file(&helper_path);
+            std::fs::copy(&self_exe, &helper_path).and_then(|_| command.spawn().map(|_| ()))
+        },
+        |e, attempt| is_transient_sharing_error(e) && attempt < INSTALLER_LAUNCH_MAX_ATTEMPTS,
+        |_| {},
+    )
 }
 
 /// 瞬态文件占用裸码唯一判定处（供重验与安装器启动共用）。
@@ -370,63 +341,69 @@ fn is_transient_code(code: u32) -> bool {
 }
 
 fn is_transient_sharing_error(e: &std::io::Error) -> bool {
-    e.raw_os_error()
-        .is_some_and(|code| is_transient_code(code as u32))
+    matches!(e.raw_os_error(), Some(code) if is_transient_code(code as u32))
 }
 
 /// 启动安装器并等待收场：退出码 0 时探测单例互斥量决定是否补拉起；非 0/未知时先补拉起再弹中性提示。
 /// `app_exe` 须为主程序安装路径（不可传副本 `current_exe()`）。
 pub(super) fn run_install_handoff(verified: VerifiedInstaller, app_exe: &std::path::Path) {
-    match launch_installer(verified) {
-        Ok(process) => {
-            let exit_code = process.wait_for_exit_code();
-            let instance_present = exit_code == Some(0)
-                && wait_main_instance_appear(
-                    INSTALLER_SETTLE_TAKEOVER_WAIT_MS,
-                    MAIN_EXIT_POLL_INTERVAL_MS,
-                );
-            if instance_present {
-                log_event!("安装器已成功收场，组件已由安装器拉起，不再重复拉起");
-            } else {
-                match exit_code {
-                    Some(0) => {
-                        // 退出码 0 = 安装器确实跑完了，只是组件没在跑：补拉一次即可，保持静默。
-                        log_event!("安装器已成功收场但组件未在跑，重新拉起主程序");
-                        let _ = relaunch_main_app_at(app_exe);
-                    }
-                    Some(code) => {
-                        // 非 0 = Setup 没跑完（官方退出码表），用户取消与静默回滚都在这里。
-                        log_event!("安装器未成功收场 (退出码: {code})，重新拉起主程序");
-                        // 先拉起再弹框：show_error 是模态的，组件不该等用户点掉框才回来。
-                        let relaunched = relaunch_main_app_at(app_exe);
-                        show_error(&settle_failure_message(Some(code), relaunched));
-                    }
-                    None => {
-                        log_event!("安装器收场结果未知，重新拉起主程序");
-                        let relaunched = relaunch_main_app_at(app_exe);
-                        show_error(&settle_failure_message(None, relaunched));
-                    }
-                }
-            }
-        }
+    let launched = retry_with_delay(
+        || try_launch_installer(&verified.path),
+        |launch, attempt| {
+            is_transient_launch_error(launch) && attempt < INSTALLER_LAUNCH_MAX_ATTEMPTS
+        },
+        |_| {},
+    );
+    // 影像加载器已在本进程创建成功时就拿到了文件，此后不必继续持有只读锁；
+    // 尤其不把它带进「等安装器收场」——那段时间可能长达数分钟。
+    drop(verified);
+    let process = match launched {
+        Ok(process) => process,
         Err(InstallerLaunch::Cancelled) => {
-            // 默认动词下 UAC 取消发生在 SetupLdr 内部，表现为非 0 退出码（走上面那一支并
+            // 默认动词下 UAC 取消发生在 SetupLdr 内部，表现为非 0 退出码（走收场分支并
             // 拿到中性提示）；本支保留给 ShellExecuteExW 自身返回 ERROR_CANCELLED 的场合。
             // 主程序已按约定退出，重新拉起应用，避免组件凭空消失。
             log_event!("安装器启动被取消，重新拉起主程序");
             let _ = relaunch_main_app_at(app_exe);
+            return;
         }
         Err(InstallerLaunch::Failed(code)) => {
-            log_event!("安装器启动失败 (错误码: {code})，重新拉起主程序");
+            match code {
+                Some(code) => log_event!("安装器启动失败 (错误码: {code})，重新拉起主程序"),
+                None => log_event!("安装器启动失败（Err 不带 Win32 错误码），重新拉起主程序"),
+            }
             // 先拉起再弹框：show_error 是模态的，组件不该等用户点掉框才回来。
             let _ = relaunch_main_app_at(app_exe);
-            show_error(&format!("启动安装程序失败 (错误码: {code})"));
+            if let Some(code) = code {
+                show_error(&format!("启动安装程序失败 (错误码: {code})"));
+            }
+            return;
         }
-        Err(InstallerLaunch::FailedWithoutCode) => {
-            log_event!("安装器启动失败（Err 不带 Win32 错误码），重新拉起主程序");
+    };
+
+    let exit_code = process.wait_for_exit_code();
+    if exit_code == Some(0) {
+        if wait_main_instance_appear(
+            INSTALLER_SETTLE_TAKEOVER_WAIT_MS,
+            MAIN_EXIT_POLL_INTERVAL_MS,
+        ) {
+            log_event!("安装器已成功收场，组件已由安装器拉起，不再重复拉起");
+        } else {
+            // 退出码 0 = 安装器确实跑完了，只是组件没在跑：补拉一次即可，保持静默。
+            log_event!("安装器已成功收场但组件未在跑，重新拉起主程序");
             let _ = relaunch_main_app_at(app_exe);
         }
+        return;
     }
+
+    match exit_code {
+        // 非 0 = Setup 没跑完（官方退出码表），用户取消与静默回滚都在这里。
+        Some(code) => log_event!("安装器未成功收场 (退出码: {code})，重新拉起主程序"),
+        None => log_event!("安装器收场结果未知，重新拉起主程序"),
+    }
+    // 先拉起再弹框：show_error 是模态的，组件不该等用户点掉框才回来。
+    let relaunched = relaunch_main_app_at(app_exe);
+    show_error(&settle_failure_message(exit_code, relaunched));
 }
 
 /// 未收场提示文案：仅陈述可证明事实（退出码与是否已受理拉起），不写「已恢复成功」。
@@ -442,33 +419,8 @@ fn settle_failure_message(exit_code: Option<u32>, relaunched: bool) -> String {
     }
 }
 
-/// 启动安装器（仅对瞬态占用重试）；启动后释放只读锁，不带进安装等待期。
-pub(super) fn launch_installer(
-    verified: VerifiedInstaller,
-) -> Result<InstallerProcess, InstallerLaunch> {
-    let mut attempt = 1;
-    let result = loop {
-        match try_launch_installer(&verified.path) {
-            Ok(process) => break Ok(process),
-            Err(other) => {
-                if !is_transient_launch_error(&other) || attempt >= INSTALLER_LAUNCH_MAX_ATTEMPTS {
-                    break Err(other);
-                }
-            }
-        }
-        attempt += 1;
-        std::thread::sleep(std::time::Duration::from_millis(
-            INSTALLER_LAUNCH_RETRY_DELAY_MS,
-        ));
-    };
-    // 影像加载器已在本进程创建成功时就拿到了文件，此后不必继续持有只读锁；
-    // 尤其不把它带进「等安装器收场」——那段时间可能长达数分钟。
-    drop(verified);
-    result
-}
-
 fn is_transient_launch_error(launch: &InstallerLaunch) -> bool {
-    matches!(launch, InstallerLaunch::Failed(code) if is_transient_code(*code))
+    matches!(launch, InstallerLaunch::Failed(Some(code)) if is_transient_code(*code))
 }
 
 fn try_launch_installer(path: &std::path::Path) -> Result<InstallerProcess, InstallerLaunch> {
@@ -502,7 +454,7 @@ fn try_launch_installer(path: &std::path::Path) -> Result<InstallerProcess, Inst
         // 与其它启动失败一致（重新拉起主程序），不会留下「无人拉起」。
         Ok(()) if sei.hProcess.is_invalid() => {
             log_event!("安装器启动返回成功但未提供进程句柄，无法等待其收场");
-            Err(InstallerLaunch::FailedWithoutCode)
+            Err(InstallerLaunch::Failed(None))
         }
         Ok(()) => Ok(InstallerProcess(sei.hProcess)),
         Err(e) => Err(classify_launch_hresult(e.code().0 as u32)),
@@ -512,8 +464,8 @@ fn try_launch_installer(path: &std::path::Path) -> Result<InstallerProcess, Inst
 fn classify_launch_hresult(hresult: u32) -> InstallerLaunch {
     match win32_code_from_hresult(hresult) {
         Some(code) if code == ERROR_CANCELLED.0 => InstallerLaunch::Cancelled,
-        Some(code) if code != 0 => InstallerLaunch::Failed(code),
-        _ => InstallerLaunch::FailedWithoutCode,
+        Some(code) if code != 0 => InstallerLaunch::Failed(Some(code)),
+        _ => InstallerLaunch::Failed(None),
     }
 }
 
@@ -536,7 +488,7 @@ mod tests {
             assert!(is_transient_code(code) == transient);
             let io = std::io::Error::from_raw_os_error(code as i32);
             assert!(is_transient_sharing_error(&io) == transient);
-            assert!(is_transient_launch_error(&InstallerLaunch::Failed(code)) == transient);
+            assert!(is_transient_launch_error(&InstallerLaunch::Failed(Some(code))) == transient);
         }
     }
 
@@ -544,32 +496,29 @@ mod tests {
     fn test_verify_failure_distinguishes_open_from_content() {
         let missing = cache_test_path("verify-missing");
         let _ = std::fs::remove_file(&missing);
-        assert!(
-            matches!(
-                verify_locked_installer(missing, "", "00"),
-                Err(VerifyFailure::Open(_))
-            ),
+        let err = verify_locked_installer(&missing, "", "00").unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(ERROR_FILE_NOT_FOUND.0 as i32),
             "文件不存在必须归因到「打不开」"
         );
 
         let tampered = cache_test_path("verify-tampered");
         let _ = std::fs::remove_file(&tampered);
         std::fs::write(&tampered, b"tampered-installer-payload").unwrap();
-        assert!(
-            matches!(
-                verify_locked_installer(tampered.clone(), "", "00"),
-                Err(VerifyFailure::Content)
-            ),
+        let err = verify_locked_installer(&tampered, "", "00").unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
             "哈希不符必须归因到「内容层」，不得因可重试而被反复打开"
         );
+        assert!(!is_transient_sharing_error(&err));
         let _ = std::fs::remove_file(&tampered);
     }
 
     #[test]
     fn test_verify_retry_capped_at_max_attempts_and_never_for_content() {
-        let transient = VerifyFailure::Open(std::io::Error::from_raw_os_error(
-            ERROR_SHARING_VIOLATION.0 as i32,
-        ));
+        let transient = std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION.0 as i32);
         let retries = (1..=INSTALLER_LAUNCH_MAX_ATTEMPTS + 1)
             .filter(|attempt| should_retry_verify(&transient, *attempt))
             .count();
@@ -579,12 +528,11 @@ mod tests {
             "瞬态打开失败的总尝试次数必须恰好是 INSTALLER_LAUNCH_MAX_ATTEMPTS"
         );
 
-        let permanent = VerifyFailure::Open(std::io::Error::from_raw_os_error(
-            ERROR_ACCESS_DENIED.0 as i32,
-        ));
+        let permanent = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32);
+        let content = std::io::Error::new(std::io::ErrorKind::InvalidData, "哈希不符");
         for attempt in 1..=INSTALLER_LAUNCH_MAX_ATTEMPTS + 1 {
             assert!(
-                !should_retry_verify(&VerifyFailure::Content, attempt),
+                !should_retry_verify(&content, attempt),
                 "内容层失败必须终局 (attempt {attempt})"
             );
             assert!(
@@ -597,15 +545,13 @@ mod tests {
     #[test]
     fn test_permanent_launch_errors_are_not_retried() {
         assert!(!is_transient_launch_error(&InstallerLaunch::Cancelled));
-        assert!(!is_transient_launch_error(&InstallerLaunch::Failed(
+        assert!(!is_transient_launch_error(&InstallerLaunch::Failed(Some(
             ERROR_ACCESS_DENIED.0
-        )));
-        assert!(!is_transient_launch_error(&InstallerLaunch::Failed(
+        ))));
+        assert!(!is_transient_launch_error(&InstallerLaunch::Failed(Some(
             ERROR_FILE_NOT_FOUND.0
-        )));
-        assert!(!is_transient_launch_error(
-            &InstallerLaunch::FailedWithoutCode
-        ));
+        ))));
+        assert!(!is_transient_launch_error(&InstallerLaunch::Failed(None)));
     }
 
     #[test]
@@ -616,11 +562,11 @@ mod tests {
         );
         assert_eq!(
             classify_launch_hresult(hresult_from_win32(ERROR_ACCESS_DENIED.0)),
-            InstallerLaunch::Failed(ERROR_ACCESS_DENIED.0)
+            InstallerLaunch::Failed(Some(ERROR_ACCESS_DENIED.0))
         );
         assert_eq!(
             classify_launch_hresult(hresult_from_win32(ERROR_SHARING_VIOLATION.0)),
-            InstallerLaunch::Failed(ERROR_SHARING_VIOLATION.0)
+            InstallerLaunch::Failed(Some(ERROR_SHARING_VIOLATION.0))
         );
     }
 
@@ -628,11 +574,11 @@ mod tests {
     fn test_launch_failure_without_win32_code_has_no_dialog_code() {
         assert_eq!(
             classify_launch_hresult(E_FAIL.0 as u32),
-            InstallerLaunch::FailedWithoutCode
+            InstallerLaunch::Failed(None)
         );
         assert_eq!(
             classify_launch_hresult(hresult_from_win32(ERROR_SUCCESS.0)),
-            InstallerLaunch::FailedWithoutCode
+            InstallerLaunch::Failed(None)
         );
     }
 

@@ -26,16 +26,14 @@ fn main() {
 
     // MSVC /DELAYLOAD：避免 winhttp/bcrypt 进入标准导入表导致主进程启动时常驻加载。
     // 可穿透 windows-link 的 raw-dylib 机制；MinGW (pc-windows-gnu) 不支持。
-    let target = std::env::var("TARGET").unwrap_or_default();
-    if target.contains("msvc") {
+    if std::env::var("TARGET").is_ok_and(|t| t.contains("msvc")) {
         println!("cargo:rustc-link-arg=/DELAYLOAD:winhttp.dll");
         println!("cargo:rustc-link-arg=/DELAYLOAD:bcrypt.dll");
         println!("cargo:rustc-link-arg=/DELAYLOAD:bcryptprimitives.dll");
         println!("cargo:rustc-link-lib=dylib=delayimp");
     }
 
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "windows" {
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_manifest(manifest);
         res.set_icon("assets/icon.ico");

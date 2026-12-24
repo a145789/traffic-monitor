@@ -5,12 +5,13 @@ use windows::Win32::Security::Cryptography::*;
 
 use crate::config::HASH_READ_BUF_BYTES;
 
-struct BcryptHandles {
+/// 增量 SHA-256：两个 BCrypt 句柄的唯一 owner，`Drop` 配对释放。
+pub(super) struct Sha256 {
     h_hash: BCRYPT_HASH_HANDLE,
     h_alg: BCRYPT_ALG_HANDLE,
 }
 
-impl Drop for BcryptHandles {
+impl Drop for Sha256 {
     fn drop(&mut self) {
         // SAFETY: h_hash/h_alg 非默认值即为已移入本结构体的 BCryptCreateHash/BCryptOpenAlgorithmProvider
         // 成功句柄，本结构体是唯一持有者；Drop 只执行一次，默认值跳过，非默认值各以配对 API 释放一次。
@@ -23,10 +24,6 @@ impl Drop for BcryptHandles {
             }
         }
     }
-}
-
-pub(super) struct Sha256 {
-    handles: BcryptHandles,
 }
 
 impl Sha256 {
@@ -43,30 +40,30 @@ impl Sha256 {
         };
         check_status(status.0, "BCryptOpenAlgorithmProvider")?;
 
-        let mut handles = BcryptHandles {
+        let mut hash = Self {
             h_hash: BCRYPT_HASH_HANDLE::default(),
             h_alg,
         };
 
         let mut h_hash = BCRYPT_HASH_HANDLE::default();
-        // SAFETY: handles.h_alg 有效；&mut h_hash 是输出参数；SHA-256 无需密钥或 IV。
-        let status = unsafe { BCryptCreateHash(handles.h_alg, &mut h_hash, None, None, 0) };
+        // SAFETY: hash.h_alg 有效；&mut h_hash 是输出参数；SHA-256 无需密钥或 IV。
+        let status = unsafe { BCryptCreateHash(hash.h_alg, &mut h_hash, None, None, 0) };
         check_status(status.0, "BCryptCreateHash")?;
-        handles.h_hash = h_hash;
+        hash.h_hash = h_hash;
 
-        Ok(Self { handles })
+        Ok(hash)
     }
 
     pub(super) fn update(&self, data: &[u8]) -> Result<(), String> {
         // SAFETY: h_hash 有效；data 是 Rust 切片保证的有效缓冲区。
-        let status = unsafe { BCryptHashData(self.handles.h_hash, data, 0) };
+        let status = unsafe { BCryptHashData(self.h_hash, data, 0) };
         check_status(status.0, "BCryptHashData")
     }
 
     pub(super) fn finish(self) -> Result<String, String> {
         let mut hash_bytes = [0u8; 32];
         // SAFETY: h_hash 有效；hash_bytes 是 32 字节缓冲区，匹配 SHA-256 输出大小。
-        let status = unsafe { BCryptFinishHash(self.handles.h_hash, &mut hash_bytes, 0) };
+        let status = unsafe { BCryptFinishHash(self.h_hash, &mut hash_bytes, 0) };
         check_status(status.0, "BCryptFinishHash")?;
         Ok(format_hex(&hash_bytes))
     }

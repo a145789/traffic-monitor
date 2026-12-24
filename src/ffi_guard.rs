@@ -21,9 +21,7 @@ impl Drop for MutexGuard {
             // 本守卫是该句柄的唯一释放者，Drop 只执行一次，CloseHandle 与创建配对且仅调用一次。
             // 字段为公开的 Copy 句柄（类型不禁止别名），安全性依赖“移入后无第二条释放路径、
             // 句柄在 Drop 前保持有效”这一调用纪律，生产侧构造点均满足。
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(self.0);
-            }
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
             #[cfg(test)]
             MUTEX_GUARD_DROPS.fetch_add(1, Ordering::SeqCst);
         }
@@ -37,9 +35,7 @@ impl Drop for MenuGuard {
         // SAFETY: self.0 为已移入本守卫的 CreatePopupMenu 成功句柄；
         // 本守卫是该菜单的唯一释放者，Drop 只执行一次，DestroyMenu 与创建配对且仅调用一次。
         // 守卫存活期内的借用（菜单项插入与弹出）不释放句柄，句柄在 Drop 前保持有效。
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(self.0);
-        }
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyMenu(self.0) };
         #[cfg(test)]
         MENU_GUARD_DROPS.fetch_add(1, Ordering::SeqCst);
     }

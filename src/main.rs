@@ -17,7 +17,7 @@ mod window;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::UI::Input::Ime::ImmDisableIME;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -32,11 +32,12 @@ use crate::collector::{
     collect_cpu, collect_memory, collect_network, shutdown_network_notifications,
 };
 use crate::config::{
-    LOWORD_MASK, MAIN_EXIT_POLL_INTERVAL_MS, MAIN_EXIT_WAIT_TIMEOUT_MS, RELAUNCHED_BY_UPDATE_ARG,
+    APP_EXE_ARG, INSTALLER_HASH_ARG, INSTALLER_PATH_ARG, LOWORD_MASK, MAIN_EXIT_POLL_INTERVAL_MS,
+    MAIN_EXIT_WAIT_TIMEOUT_MS, PARENT_PID_ARG, PARENT_START_ARG, RELAUNCHED_BY_UPDATE_ARG,
     TIMER_ID_AUTO_UPDATE, TIMER_ID_CPU_MEM, TIMER_ID_FULLSCREEN, TIMER_ID_INIT_TRIM,
     TIMER_ID_NETWORK, TIMER_ID_REBUILD_RETRY, TIMER_ID_RECOVERY, TIMER_INTERVAL_INIT_TRIM,
-    WATCHDOG_CLASS, WM_APP_TRAY, WM_USER_NETWORK_DISCONNECTED, WM_USER_NETWORK_RECONNECTED,
-    WM_USER_QUIT_REQUEST, WM_USER_UPDATE_ACTION,
+    UPDATE_INSTALL_ARG, WATCHDOG_CLASS, WM_APP_TRAY, WM_USER_NETWORK_DISCONNECTED,
+    WM_USER_NETWORK_RECONNECTED, WM_USER_QUIT_REQUEST, WM_USER_UPDATE_ACTION,
 };
 use crate::power::{
     register_power_notifications, register_session_notification, unregister_power_notifications,
@@ -59,13 +60,13 @@ use crate::update::{
 };
 use crate::util::{
     AtomicHwnd, current_process_is_elevated, diag, log_event, main_instance_exists, os_to_wide,
-    refresh_debug_log_flag, set_low_memory_priority, show_error, to_wide, trim_working_set,
-    wait_main_instance_appear, window_process_is_elevated,
+    poll_until, refresh_debug_log_flag, set_low_memory_priority, show_error, to_wide,
+    trim_working_set, wait_main_instance_appear, window_process_is_elevated,
 };
 use crate::window::{
     create_main_window, create_watchdog_window, embed_in_taskbar, invalidate_last_rect,
-    invalidate_taskbar_cache, reembed_if_lost, register_watchdog_class, register_window_class,
-    update_taskbar_position,
+    invalidate_taskbar_cache, invalidate_window, reembed_if_lost, register_watchdog_class,
+    register_window_class, update_taskbar_position,
 };
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
@@ -73,12 +74,6 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static CURRENT_MAIN_HWND: AtomicHwnd = AtomicHwnd::new();
 /// 退出请求幂等门；写/读：`claim_exit_request`（`swap(true, AcqRel)`），保证退出序列只执行一次。
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-/// 只读观测当前主窗口句柄（冒烟测试用）。
-#[cfg(test)]
-pub(crate) fn current_main_hwnd() -> Option<HWND> {
-    CURRENT_MAIN_HWND.load()
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CliArgs {
@@ -96,32 +91,24 @@ struct CliArgs {
 }
 
 fn parse_cli_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> CliArgs {
-    use std::ffi::OsStr;
     let mut cli = CliArgs::default();
     let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
-        let s = arg.as_os_str();
-        if s == OsStr::new("--quit") {
-            cli.quit = true;
-        } else if s == OsStr::new("--check-update") {
-            cli.check_update = true;
-        } else if s == OsStr::new(crate::config::UPDATE_INSTALL_ARG) {
-            cli.update_install = true;
-        } else if s == OsStr::new("--manual") {
-            cli.manual = true;
-        } else if s == OsStr::new(RELAUNCHED_BY_UPDATE_ARG) {
-            cli.relaunched_by_update = true;
-        } else if s == OsStr::new(crate::config::PARENT_PID_ARG) {
-            cli.parent_pid = take_parent_value(&mut args);
-        } else if s == OsStr::new(crate::config::PARENT_START_ARG) {
-            cli.parent_start = take_parent_value(&mut args);
-        } else if s == OsStr::new(crate::config::INSTALLER_PATH_ARG) {
-            cli.installer_path = take_value_os(&mut args);
-        } else if s == OsStr::new(crate::config::INSTALLER_HASH_ARG) {
-            cli.installer_hash =
-                take_value_os(&mut args).and_then(|value| value.to_str().map(str::to_string));
-        } else if s == OsStr::new(crate::config::APP_EXE_ARG) {
-            cli.app_exe = take_value_os(&mut args);
+        match arg.to_str() {
+            Some("--quit") => cli.quit = true,
+            Some("--check-update") => cli.check_update = true,
+            Some(UPDATE_INSTALL_ARG) => cli.update_install = true,
+            Some("--manual") => cli.manual = true,
+            Some(RELAUNCHED_BY_UPDATE_ARG) => cli.relaunched_by_update = true,
+            Some(PARENT_PID_ARG) => cli.parent_pid = take_value(&mut args),
+            Some(PARENT_START_ARG) => cli.parent_start = take_value(&mut args),
+            Some(INSTALLER_PATH_ARG) => cli.installer_path = take_value_os(&mut args),
+            Some(INSTALLER_HASH_ARG) => {
+                cli.installer_hash =
+                    take_value_os(&mut args).and_then(|value| value.into_string().ok());
+            }
+            Some(APP_EXE_ARG) => cli.app_exe = take_value_os(&mut args),
+            _ => {}
         }
     }
     cli
@@ -132,25 +119,21 @@ fn take_value_os(
     args: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
 ) -> Option<std::ffi::OsString> {
     // 非 UTF-8 参数不可能以 ASCII 的 "--" 开头，按「非标志形态」消费是安全的。
-    let flag_shaped = args
-        .peek()
-        .and_then(|next| next.to_str())
-        .is_some_and(|text| text.starts_with("--"));
-    if flag_shaped {
+    if args
+        .peek()?
+        .to_str()
+        .is_some_and(|text| text.starts_with("--"))
+    {
         return None;
     }
     args.next()
 }
 
-/// 取紧随标志的十进制父身份值；不消费标志形态的下一个参数（防误吞后续标志）。
-fn take_parent_value<T: std::str::FromStr>(
+/// 取紧随标志的十进制数值；不消费标志形态的下一个参数（防误吞后续标志）。
+fn take_value<T: std::str::FromStr>(
     args: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
 ) -> Option<T> {
-    match args.peek().and_then(|next| next.to_str()) {
-        Some(text) if !text.starts_with("--") => {}
-        _ => return None,
-    }
-    args.next()?.to_str()?.parse().ok()
+    take_value_os(args)?.to_str()?.parse().ok()
 }
 
 /// `--quit`：投递退出请求至顶层看门狗（主窗口嵌入后是 `WS_CHILD`，`FindWindowW` 查不到）。
@@ -166,25 +149,21 @@ fn quit_existing_instance() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_USER_QUIT_REQUEST, WPARAM(0), LPARAM(0));
         }
-        for _ in 0..(u64::from(MAIN_EXIT_WAIT_TIMEOUT_MS) / MAIN_EXIT_POLL_INTERVAL_MS) {
-            std::thread::sleep(std::time::Duration::from_millis(MAIN_EXIT_POLL_INTERVAL_MS));
-            let exist = unsafe { FindWindowW(class_pcw, PCWSTR(std::ptr::null())) };
-            if exist.is_err() {
-                break;
-            }
-        }
+        // SAFETY: class_pcw 指向以 NUL 结尾的类名，title 传 null；仅查询窗口是否已销毁。
+        poll_until(
+            u64::from(MAIN_EXIT_WAIT_TIMEOUT_MS),
+            MAIN_EXIT_POLL_INTERVAL_MS,
+            || unsafe { FindWindowW(class_pcw, PCWSTR(std::ptr::null())) }.is_err(),
+        );
     }
 }
 
 /// 已提权实例自去提权（在单例锁前调用）；返回 true 表示本进程须退出。
 /// high IL 下 UIPI 会切断与 explorer 的窗口消息交互。仅在确认存在未提权 shell 且替代实例接管互斥量后退出；否则维持现状。
 fn de_elevate_self(relaunched_by_update: bool) -> bool {
-    let elevated = match current_process_is_elevated() {
-        Some(value) => value,
-        None => {
-            log_event!("完整性自检: 无法读取本进程令牌的提权状态，维持现状");
-            return false;
-        }
+    let Some(elevated) = current_process_is_elevated() else {
+        log_event!("完整性自检: 无法读取本进程令牌的提权状态，维持现状");
+        return false;
     };
     if !elevated {
         if relaunched_by_update {
@@ -258,6 +237,11 @@ fn init_single_instance() -> Option<crate::ffi_guard::MutexGuard> {
     })
 }
 
+/// 启动期失败弹框后返回 `None`（调用方早退）；成功原样返回。
+fn report_fatal<T>(result: Result<T, String>) -> Option<T> {
+    result.map_err(|e| show_error(&e)).ok()
+}
+
 fn main() {
     let cli = parse_cli_args(std::env::args_os().skip(1));
     if cli.quit {
@@ -298,9 +282,8 @@ fn main() {
     }
 
     // guard 须活到消息循环结束（提前 drop 会放行第二实例）。
-    let _mutex_guard = match init_single_instance() {
-        Some(guard) => guard,
-        None => return,
+    let Some(_mutex_guard) = init_single_instance() else {
+        return;
     };
 
     // 主进程仅降内存优先级（不影响 CPU 调度）；EcoQoS 仅用于短生命周期子进程。
@@ -312,13 +295,11 @@ fn main() {
         let _ = ImmDisableIME(u32::MAX);
     }
 
-    if let Err(e) = register_window_class() {
-        show_error(&e);
+    if report_fatal(register_window_class()).is_none() {
         return;
     }
 
-    if let Err(e) = register_watchdog_class() {
-        show_error(&e);
+    if report_fatal(register_watchdog_class()).is_none() {
         return;
     }
 
@@ -333,54 +314,34 @@ fn main() {
     }
     TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Release);
 
-    let watchdog = match create_watchdog_window() {
-        Ok(h) => h,
-        Err(e) => {
-            show_error(&e);
-            return;
-        }
+    let Some(watchdog) = report_fatal(create_watchdog_window()) else {
+        return;
     };
     arm_recovery_timer(watchdog);
 
-    let hwnd = match create_main_window() {
-        Ok(h) => h,
-        Err(e) => {
-            show_error(&e);
-            return;
-        }
+    let Some(hwnd) = report_fatal(create_main_window()) else {
+        return;
     };
     CURRENT_MAIN_HWND.store(hwnd);
 
-    register_power_notifications(hwnd);
+    // 嵌入/绑定失败不中止启动：其余功能先就位，由 2s tick 上 `reembed_if_lost` 静默重试。
+    ENABLE_AUTO_UPDATE.store(load_auto_update_enabled(), Ordering::Relaxed);
 
-    // 嵌入失败不中止启动：其余功能先就位，由 2s tick 上 `reembed_if_lost` 静默重试。
-    if let Err(e) = embed_in_taskbar(hwnd) {
-        show_error(&format!(
-            "嵌入任务栏失败: {e}。请确认 explorer.exe 正在运行。"
-        ));
-    }
+    let Some(renderer) =
+        report_fatal(Renderer::new().map_err(|e| format!("初始化渲染器失败: {e}")))
+    else {
+        return;
+    };
+    renderer::set_renderer(renderer);
 
-    let auto_update = load_auto_update_enabled();
-    ENABLE_AUTO_UPDATE.store(auto_update, Ordering::Relaxed);
-
-    match Renderer::new() {
-        Ok(r) => renderer::set_renderer(r),
-        Err(e) => {
-            show_error(&format!("初始化渲染器失败: {e}"));
-            return;
-        }
-    }
-
-    if !bind_display_and_timers(hwnd) {
-        show_error("创建监测定时器失败");
-        // 启动失败早退同样要归还已建资源：否则任务栏会留下悬空托盘图标直到进程退出，
-        // 渲染器持有的 GDI 资源也不会提前归还。
+    if !bind_main_window(hwnd, false) {
+        // 启动失败早退同样要归还已建资源：否则任务栏会留下悬空托盘图标、电源订阅仍挂在
+        // 当前 HWND 上，渲染器持有的 GDI 资源也不会提前归还。
+        unregister_power_notifications();
         remove_tray_icon();
         renderer::take_renderer();
         return;
     }
-
-    register_session_notification(hwnd);
 
     init_cleanup_temp();
     if cli.relaunched_by_update {
@@ -449,12 +410,38 @@ fn bind_display_and_timers(hwnd: HWND) -> bool {
         DPI_DIRTY.store(true, Ordering::Release);
     }
 
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
+    invalidate_window(hwnd);
 
     // 核心定时器任一失败即登记缺失集合，由恢复调度器只增不删地补建。
     resync_monitoring_timers(hwnd).is_empty()
+}
+
+/// 新主窗口的共享绑定尾段：电源订阅 → 嵌入任务栏 → 监测定时器与托盘 → 会话通知。
+/// 重建路径先注册会话通知再清旧托盘/嵌入（定时器失败也不丢新 HWND 的会话绑定）；启动路径在定时器
+/// 成功后才注册。失败只提示不中止；返回监测定时器是否全部就位，`rebuild` 切换提示文案与重建专属动作。
+fn bind_main_window(hwnd: HWND, rebuild: bool) -> bool {
+    register_power_notifications(hwnd);
+    if rebuild {
+        // 重建须先于嵌入与定时器恢复绑定会话通知：本轮定时器补建失败时新 HWND 仍已注册。
+        register_session_notification(hwnd);
+        remove_tray_icon();
+    }
+    let (prefix, embed_hint, timers_failure) = if rebuild {
+        ("Explorer 重启后", "", "恢复监测定时器失败")
+    } else {
+        ("", "。请确认 explorer.exe 正在运行。", "创建监测定时器失败")
+    };
+    if let Err(e) = embed_in_taskbar(hwnd) {
+        show_error(&format!("{prefix}嵌入任务栏失败: {e}{embed_hint}"));
+    }
+    if !bind_display_and_timers(hwnd) {
+        show_error(&format!("{prefix}{timers_failure}"));
+        return false;
+    }
+    if !rebuild {
+        register_session_notification(hwnd);
+    }
+    true
 }
 
 /// Explorer 重启重建：只能由看门狗触发（任务栏销毁会级联销毁跨进程 child，且 `TaskbarCreated` 只投递顶层窗口）。
@@ -466,13 +453,12 @@ fn rebuild_main_window(watchdog: HWND) {
     unregister_session_notification();
     unregister_power_notifications();
 
-    let old = CURRENT_MAIN_HWND.take();
-    if let Some(old_hwnd) = old {
-        // SAFETY: 主窗口与看门狗同在 UI 线程创建；IsWindow 过滤陈旧句柄后销毁安全。
-        if unsafe { IsWindow(Some(old_hwnd)) }.as_bool() {
-            unsafe {
-                let _ = DestroyWindow(old_hwnd);
-            }
+    // SAFETY: 主窗口与看门狗同在 UI 线程创建；IsWindow 过滤陈旧句柄后销毁安全。
+    if let Some(old_hwnd) = CURRENT_MAIN_HWND.take()
+        && unsafe { IsWindow(Some(old_hwnd)) }.as_bool()
+    {
+        unsafe {
+            let _ = DestroyWindow(old_hwnd);
         }
     }
 
@@ -492,19 +478,8 @@ fn rebuild_main_window(watchdog: HWND) {
     // 新窗口须失效位置缓存，避免继承旧句柄矩形跳过首次定位。
     invalidate_last_rect();
 
-    register_power_notifications(hwnd);
-    register_session_notification(hwnd);
-
-    remove_tray_icon();
-
     // 嵌入失败不中止恢复：由 `reembed_if_lost` 周期重试。
-    if let Err(e) = embed_in_taskbar(hwnd) {
-        show_error(&format!("Explorer 重启后嵌入任务栏失败: {e}"));
-    }
-
-    if !bind_display_and_timers(hwnd) {
-        show_error("Explorer 重启后恢复监测定时器失败");
-    }
+    bind_main_window(hwnd, true);
 }
 
 /// 经 `IsWindow` 校验的当前有效主窗口句柄（跨消息/线程控制动作必须经此获取）。
@@ -532,14 +507,6 @@ pub(crate) fn begin_exit() {
     }
 }
 
-/// 看门狗完成退出序列：先撤销重建重试与恢复调度（退出在即，留着只会在 WM_QUIT
-/// 被处理前再造孤儿窗口或再跑一轮恢复动作），再执行退出序列。
-fn finish_exit_from_watchdog(watchdog: HWND) {
-    disarm_rebuild_retry(watchdog);
-    disarm_recovery_timer(watchdog);
-    begin_exit();
-}
-
 /// 主题（浅色/深色）变更的共享处理：重算文字颜色并整幅重绘。
 ///
 /// 两个窗口过程共用：主窗口分支只在启动后、嵌入任务栏之前可达（`SetParent` 之后它
@@ -548,15 +515,7 @@ fn finish_exit_from_watchdog(watchdog: HWND) {
 /// 多余重绘，因此不需要为去重引入新状态。
 fn apply_theme_change(hwnd: HWND) {
     renderer::with_renderer(|r| r.update_text_color());
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
-}
-
-fn apply_theme_change_to_main() {
-    if let Some(hwnd) = live_main_hwnd() {
-        apply_theme_change(hwnd);
-    }
+    invalidate_window(hwnd);
 }
 
 pub extern "system" fn watchdog_wnd_proc(
@@ -573,7 +532,10 @@ pub extern "system" fn watchdog_wnd_proc(
 
     match msg {
         WM_USER_QUIT_REQUEST => {
-            finish_exit_from_watchdog(hwnd);
+            // 退出在即：先撤销重建重试与恢复调度，避免 WM_QUIT 处理前再造孤儿窗口或跑恢复动作。
+            disarm_rebuild_retry(hwnd);
+            disarm_recovery_timer(hwnd);
+            begin_exit();
             LRESULT(0)
         }
 
@@ -596,21 +558,14 @@ pub extern "system" fn watchdog_wnd_proc(
             LRESULT(0)
         }
 
-        WM_SETTINGCHANGE => {
-            // SAFETY: OS 保证 lparam 指向 NUL 结尾宽字符串（或 null）。
-            if unsafe { is_immersive_color_set(lparam) } {
-                apply_theme_change_to_main();
-            }
-            // 嵌入后主窗口收不到顶层广播与 WM_DPICHANGED，此为加速通知通道（周期探针兜底）。
+        // 嵌入后主窗口收不到顶层广播与 WM_DPICHANGED，两者均仅作加速通道（周期探针兜底）。
+        WM_SETTINGCHANGE | WM_DPICHANGED => {
             if let Some(hwnd) = live_main_hwnd() {
-                sync_dpi(hwnd);
-            }
-            LRESULT(0)
-        }
-
-        // 隐藏顶层窗口不保证收到 WM_DPICHANGED，仅作加速通道（主路径为周期探针）。
-        WM_DPICHANGED => {
-            if let Some(hwnd) = live_main_hwnd() {
+                // SAFETY: OS 保证 WM_SETTINGCHANGE 的 lparam 指向 NUL 结尾宽字符串（或 null）；
+                // WM_DPICHANGED 分支短路不读取。
+                if msg == WM_SETTINGCHANGE && unsafe { is_immersive_color_set(lparam) } {
+                    apply_theme_change(hwnd);
+                }
                 sync_dpi(hwnd);
             }
             LRESULT(0)
@@ -638,41 +593,30 @@ fn handle_timer(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                 sync_dpi(hwnd);
                 // 嵌入失败自愈；重嵌入成功须重绘以免分层窗口空白。
                 if reembed_if_lost(hwnd) {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    invalidate_window(hwnd);
                 }
                 check_fullscreen(hwnd);
             }
         }
-        TIMER_ID_NETWORK => {
-            if !is_suspended() && !MONITOR_FULLSCREEN.load(Ordering::Acquire) {
-                // 须先于定位：DPI 事务提交后定位才允许更新尺寸。
-                sync_dpi(hwnd);
-                // 任务栏通知区域变化时，即使数值不变也必须刷新新位置的画布。
-                let position_changed = update_taskbar_position(hwnd);
-                collect_network(hwnd);
-                if position_changed {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
-                } else {
-                    renderer::invalidate_if_values_changed(hwnd);
-                }
-            }
-        }
-        TIMER_ID_CPU_MEM => {
-            if !is_suspended() && !MONITOR_FULLSCREEN.load(Ordering::Acquire) {
-                collect_cpu();
-                collect_memory();
+        TIMER_ID_NETWORK if !is_suspended() && !MONITOR_FULLSCREEN.load(Ordering::Acquire) => {
+            // 须先于定位：DPI 事务提交后定位才允许更新尺寸。
+            sync_dpi(hwnd);
+            // 任务栏通知区域变化时，即使数值不变也必须刷新新位置的画布。
+            let position_changed = update_taskbar_position(hwnd);
+            collect_network(hwnd);
+            if position_changed {
+                invalidate_window(hwnd);
+            } else {
                 renderer::invalidate_if_values_changed(hwnd);
             }
         }
-        TIMER_ID_AUTO_UPDATE => {
-            let active = !is_suspended() && !MONITOR_FULLSCREEN.load(Ordering::Acquire);
-            if active {
-                start_auto_check();
-            }
+        TIMER_ID_CPU_MEM if !is_suspended() && !MONITOR_FULLSCREEN.load(Ordering::Acquire) => {
+            collect_cpu();
+            collect_memory();
+            renderer::invalidate_if_values_changed(hwnd);
+        }
+        TIMER_ID_AUTO_UPDATE if !is_suspended() && !MONITOR_FULLSCREEN.load(Ordering::Acquire) => {
+            start_auto_check();
         }
         _ => {}
     }
@@ -723,9 +667,7 @@ pub extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_DPICHANGED => {
             // 仅嵌入前可达（嵌入后走看门狗转发与周期探针）；失败保持脏位且不弹框。
             sync_dpi(hwnd);
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+            invalidate_window(hwnd);
             LRESULT(0)
         }
 
@@ -750,6 +692,9 @@ pub extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::current_main_hwnd;
 
 #[cfg(test)]
 mod tests {
@@ -951,10 +896,15 @@ mod tests {
 
     #[test]
     fn stale_main_hwnd_is_rejected() {
-        CURRENT_MAIN_HWND.store_raw(0x0BAD_F00D);
+        CURRENT_MAIN_HWND.store(super::HWND(0x0BAD_F00D as *mut _));
         assert!(live_main_hwnd().is_none());
 
         CURRENT_MAIN_HWND.clear();
         assert!(live_main_hwnd().is_none());
+    }
+
+    // 跨模块冒烟测试观测口（仅测试构建存在）。
+    pub(crate) fn current_main_hwnd() -> Option<super::HWND> {
+        CURRENT_MAIN_HWND.load()
     }
 }

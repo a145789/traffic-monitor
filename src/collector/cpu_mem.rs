@@ -28,50 +28,38 @@ pub fn collect_cpu() {
     let mut user_time = FILETIME::default();
 
     // SAFETY: 传入的指针均指向当前栈帧的有效 FILETIME；API 仅在调用期间写入。
-    let ok = unsafe {
+    if unsafe {
         windows::Win32::System::Threading::GetSystemTimes(
             Some(std::ptr::addr_of_mut!(idle_time)),
             Some(std::ptr::addr_of_mut!(kernel_time)),
             Some(std::ptr::addr_of_mut!(user_time)),
         )
-        .is_ok()
-    };
-
-    if !ok {
+    }
+    .is_err()
+    {
         return;
     }
 
-    let idle_time = filetime_to_u64(idle_time);
-    let kernel_time = filetime_to_u64(kernel_time);
-    let user_time = filetime_to_u64(user_time);
+    let current = CpuTimes {
+        idle: filetime_to_u64(idle_time),
+        kernel: filetime_to_u64(kernel_time),
+        user: filetime_to_u64(user_time),
+    };
 
     CPU_BASELINE.with(|baseline| {
-        let Some(prev) = baseline.get() else {
-            baseline.set(Some(CpuTimes {
-                idle: idle_time,
-                kernel: kernel_time,
-                user: user_time,
-            }));
+        let Some(prev) = baseline.replace(Some(current)) else {
             return;
         };
 
-        let idle_diff = idle_time.saturating_sub(prev.idle);
-        let kernel_diff = kernel_time.saturating_sub(prev.kernel);
-        let user_diff = user_time.saturating_sub(prev.user);
-
-        baseline.set(Some(CpuTimes {
-            idle: idle_time,
-            kernel: kernel_time,
-            user: user_time,
-        }));
-
         // GetSystemTimes 的 kernel 时间包含 idle，total = kernel + user 为全部时钟滴答。
-        let total = kernel_diff + user_diff;
+        let total =
+            current.kernel.saturating_sub(prev.kernel) + current.user.saturating_sub(prev.user);
         if total == 0 {
             return;
         }
 
         // 减法同样饱和：idle_diff > total 时钳制为 0%，下周期自愈。
+        let idle_diff = current.idle.saturating_sub(prev.idle);
         let usage = (total.saturating_sub(idle_diff) * 100 / total).min(100) as u32;
         CPU_USAGE.store(usage, Ordering::Relaxed);
     });
@@ -84,9 +72,7 @@ pub fn collect_memory() {
     };
 
     // SAFETY: dwLength 已按 API 要求设置；mem_info 为栈上独占结构体，API 仅在调用期间填充。
-    let ok = unsafe { GlobalMemoryStatusEx(&mut mem_info).is_ok() };
-
-    if ok {
+    if unsafe { GlobalMemoryStatusEx(&mut mem_info) }.is_ok() {
         MEM_USAGE.store(mem_info.dwMemoryLoad as u32, Ordering::Relaxed);
     }
 }

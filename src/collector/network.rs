@@ -45,11 +45,10 @@ thread_local! {
     /// 本轮是否走了「零候选救回」；日志按进入该状态的那一次记一条（见
     /// `should_log_fallback`）。仅 UI 线程访问，故用 `Cell` 而非原子。
     static FALLBACK_ACTIVE: Cell<bool> = const { Cell::new(false) };
-    /// 合资格 Up 接口的缓存（LUID + 虚拟网卡偏好判定）；每 tick 仍用 `GetIfEntry2` 重检。
-    /// 写：`rebuild_cache`（UI 线程）；失效触发：`NotifyIpInterfaceChange` 或 `BLACKLIST_REFRESH_SECS` 兜底。
-    static CANDIDATE_CACHE: RefCell<Option<Vec<CachedInterface>>> = const { RefCell::new(None) };
-    /// 缓存最近一次成功重建的时刻；低频全量刷新兜底的判据。仅 UI 线程读写。
-    static CACHE_BUILT_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// 合资格 Up 接口缓存（LUID + 虚拟网卡偏好判定 + 最近一次成功重建时刻）；每 tick 仍用
+    /// `GetIfEntry2` 重检。写/读：UI 线程；失效触发：`NotifyIpInterfaceChange` 回调置位或
+    /// `BLACKLIST_REFRESH_SECS` 兜底。
+    static CANDIDATE_CACHE: RefCell<Option<(Vec<CachedInterface>, Instant)>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy)]
@@ -89,9 +88,7 @@ impl Drop for MibTable {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: self.0 由 GetIfTable2 分配，FreeMibTable 配对释放。
-            unsafe {
-                FreeMibTable(self.0 as *const _);
-            }
+            unsafe { FreeMibTable(self.0 as *const _) };
         }
     }
 }
@@ -120,40 +117,28 @@ pub fn collect_network(hwnd: HWND) {
             rebuilt_this_tick = true;
         }
 
-        let outcome = CANDIDATE_CACHE.with(|cell| {
-            let cache = cell.borrow();
-            match cache.as_deref() {
-                Some(cache) => query_cached_interfaces(cache),
-                None => QueryOutcome::Unavailable,
-            }
+        let outcome = CANDIDATE_CACHE.with(|cell| match cell.borrow().as_ref() {
+            Some((entries, _)) => query_cached_interfaces(entries),
+            None => QueryOutcome::Unavailable,
         });
-
         match outcome {
-            QueryOutcome::Complete(rows) => {
-                finish_collection(hwnd, &rows);
-                return;
-            }
-            QueryOutcome::StaleCache => {
-                if rebuilt_this_tick {
-                    // 刚重建过仍查不到接口：按采集不可用处理，避免同一 tick 内死循环重建。
-                    return;
-                }
+            QueryOutcome::Complete(rows) => return finish_collection(hwnd, &rows),
+            QueryOutcome::StaleCache if !rebuilt_this_tick => {
                 CACHE_INVALIDATED.store(true, Ordering::Release);
             }
-            QueryOutcome::Unavailable => return,
+            // 刚重建过仍查不到接口（或缓存缺失）：按采集不可用处理，避免同一 tick 内死循环重建。
+            QueryOutcome::StaleCache | QueryOutcome::Unavailable => return,
         }
     }
 }
 
 fn take_cache_rebuild_needed() -> bool {
-    let invalidated = CACHE_INVALIDATED.swap(false, Ordering::AcqRel);
-    let missing = CANDIDATE_CACHE.with(|cell| cell.borrow().is_none());
-    let stale = CACHE_BUILT_AT.with(|built| {
-        built
-            .get()
-            .is_none_or(|at| at.elapsed().as_secs() >= BLACKLIST_REFRESH_SECS)
-    });
-    invalidated || missing || stale
+    CACHE_INVALIDATED.swap(false, Ordering::AcqRel)
+        || CANDIDATE_CACHE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_none_or(|(_, at)| at.elapsed().as_secs() >= BLACKLIST_REFRESH_SECS)
+        })
 }
 
 /// 全量枚举并重建候选缓存：收结构合格且当前 Up 的接口，记录 LUID 与重建时刻的虚拟网卡
@@ -163,41 +148,37 @@ fn take_cache_rebuild_needed() -> bool {
 fn rebuild_cache() -> bool {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     // SAFETY: 成功时 OS 分配表，由 MibTable Drop → FreeMibTable 释放。
-    let result = unsafe { GetIfTable2(&mut table) };
-    if result.0 != 0 || table.is_null() {
+    if unsafe { GetIfTable2(&mut table) }.0 != 0 || table.is_null() {
         return false;
     }
-
-    let table_wrapper = MibTable(table);
-    let entries = build_cache_entries(table_wrapper.rows());
-    CANDIDATE_CACHE.with(|cell| *cell.borrow_mut() = Some(entries));
-    CACHE_BUILT_AT.with(|built| built.set(Some(Instant::now())));
+    let entries = build_cache_entries(MibTable(table).rows());
+    CANDIDATE_CACHE.with(|cell| *cell.borrow_mut() = Some((entries, Instant::now())));
     true
 }
 
 fn build_cache_entries(rows: &[MIB_IF_ROW2]) -> Vec<CachedInterface> {
     rows.iter()
         .filter(|row| is_valid_interface(row) && row.OperStatus == IfOperStatusUp)
-        .map(|row| {
-            // SAFETY: 系统已初始化的 InterfaceLuid 联合体，只读 Value。
-            let luid = unsafe { row.InterfaceLuid.Value };
-            CachedInterface {
-                luid,
-                virtual_preferred_out: is_virtual_preferred_out(row),
-            }
+        .map(|row| CachedInterface {
+            luid: interface_luid(row),
+            virtual_preferred_out: is_virtual_preferred_out(row),
         })
         .collect()
+}
+
+fn interface_luid(row: &MIB_IF_ROW2) -> u64 {
+    // SAFETY: 系统已初始化的 InterfaceLuid 联合体，只读 Value。
+    unsafe { row.InterfaceLuid.Value }
 }
 
 /// 单接口查询失败归类（纯函数）：`ERROR_FILE_NOT_FOUND` 表示 LUID 已不存在（缓存陈旧），
 /// 其余错误不是缓存失效证据，只能按本周期采集不可用处理。
 fn classify_query_error(code: u32) -> QueryOutcome {
     if code == ERROR_FILE_NOT_FOUND.0 {
-        QueryOutcome::StaleCache
-    } else {
-        diag!("GetIfEntry2 查询接口失败: {code}");
-        QueryOutcome::Unavailable
+        return QueryOutcome::StaleCache;
     }
+    diag!("GetIfEntry2 查询接口失败: {code}");
+    QueryOutcome::Unavailable
 }
 
 enum QueryOutcome {
@@ -241,15 +222,11 @@ fn finish_collection(hwnd: HWND, rows: &[QueriedRow]) {
     NET_SPEED_UP.store(best_speed_up, Ordering::Relaxed);
 
     if current_data.is_empty() {
-        let count = CONSECUTIVE_ZERO_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-        if count == BACKOFF_ZERO_THRESHOLD {
+        if CONSECUTIVE_ZERO_COUNT.fetch_add(1, Ordering::Relaxed) + 1 == BACKOFF_ZERO_THRESHOLD {
             post_to_main(hwnd, WM_USER_NETWORK_DISCONNECTED);
         }
-    } else {
-        let previous = CONSECUTIVE_ZERO_COUNT.swap(0, Ordering::Relaxed);
-        if previous >= BACKOFF_ZERO_THRESHOLD {
-            post_to_main(hwnd, WM_USER_NETWORK_RECONNECTED);
-        }
+    } else if CONSECUTIVE_ZERO_COUNT.swap(0, Ordering::Relaxed) >= BACKOFF_ZERO_THRESHOLD {
+        post_to_main(hwnd, WM_USER_NETWORK_RECONNECTED);
     }
 }
 
@@ -257,35 +234,18 @@ fn finish_collection(hwnd: HWND, rows: &[QueriedRow]) {
 /// 虚拟偏好仅影响优先级；若合格 Up 接口全被偏好排除则退回全部合格接口，避免纯虚拟网卡环境恒显示 0 B/s。
 fn fill_candidates(out: &mut HashMap<u64, (u64, u64)>, rows: &[QueriedRow]) -> bool {
     out.clear();
-
-    let mut eligible: Vec<(u64, u64, u64, bool)> = Vec::with_capacity(rows.len());
-    for queried in rows {
-        let row = &queried.row;
-        if !is_valid_interface(row) || row.OperStatus != IfOperStatusUp {
-            continue;
-        }
-        // SAFETY: 系统已初始化的 InterfaceLuid 联合体，只读 Value。
-        let luid = unsafe { row.InterfaceLuid.Value };
-        eligible.push((
-            luid,
-            row.InOctets,
-            row.OutOctets,
-            queried.virtual_preferred_out,
-        ));
+    let eligible = move || {
+        rows.iter()
+            .filter(|q| is_valid_interface(&q.row) && q.row.OperStatus == IfOperStatusUp)
+    };
+    let all_virtual = eligible().all(|q| q.virtual_preferred_out);
+    if all_virtual && eligible().next().is_none() {
+        return false;
     }
-
-    for (luid, in_octets, out_octets, virtual_preferred_out) in &eligible {
-        if !virtual_preferred_out {
-            out.insert(*luid, (*in_octets, *out_octets));
-        }
+    for q in eligible().filter(|q| all_virtual || !q.virtual_preferred_out) {
+        out.insert(interface_luid(&q.row), (q.row.InOctets, q.row.OutOctets));
     }
-
-    if out.is_empty() && !eligible.is_empty() {
-        out.extend(eligible.into_iter().map(|(luid, i, o, _)| (luid, (i, o))));
-        return true;
-    }
-
-    false
+    all_virtual
 }
 
 /// 救回日志去重（纯函数）：只在「本轮进入救回状态」时为真。
@@ -298,10 +258,9 @@ fn should_log_fallback(previous: bool, current: bool) -> bool {
 
 fn report_zero_candidate_fallback(fell_back: bool) {
     FALLBACK_ACTIVE.with(|active| {
-        if should_log_fallback(active.get(), fell_back) {
+        if should_log_fallback(active.replace(fell_back), fell_back) {
             log_event!("接口筛选零候选（候选均被名字黑名单否掉），已退回类型+MAC 判据选卡");
         }
-        active.set(fell_back);
     });
 }
 
@@ -348,37 +307,23 @@ pub fn shutdown_network_notifications() {
     }
     // SAFETY: raw 来自成功的 NotifyIpInterfaceChange 且经 swap(0) 只取走一次；调用点不在
     // 回调内，CancelMibChangeNotify2 会等待在途回调结束后返回，之后不再有回调访问本模块状态。
-    unsafe {
-        let _ = CancelMibChangeNotify2(HANDLE(raw as *mut std::ffi::c_void));
-    }
+    let _ = unsafe { CancelMibChangeNotify2(HANDLE(raw as *mut std::ffi::c_void)) };
 }
 
 fn post_to_main(hwnd: HWND, msg: u32) {
     // SAFETY: PostMessageW 只投递消息，线程安全；窗口已销毁时返回错误。
-    unsafe {
-        if PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)).is_err() {
-            diag!("投递网络状态消息({msg}) 到主窗口失败");
-        }
+    if unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) }.is_err() {
+        diag!("投递网络状态消息({msg}) 到主窗口失败");
     }
 }
 
 /// 接口资格判据：类型白名单 + MAC 非零 + 排除 `FilterInterface`（虚拟网卡偏好随后叠加）。
 /// 不要求 `HardwareInterface`：Hyper-V/WSL2/Docker 的 vEthernet 等虚拟网口为 false。
 fn is_valid_interface(row: &MIB_IF_ROW2) -> bool {
-    if !SUPPORTED_IF_TYPES.contains(&row.Type) {
-        return false;
-    }
-
-    if row.PhysicalAddressLength == 0 {
-        return false;
-    }
-
-    // 过滤层（WFP/QoS 等）镜像底层接口计数，排除以防重复放大候选。
-    if row.InterfaceAndOperStatusFlags._bitfield & FILTER_INTERFACE_FLAG != 0 {
-        return false;
-    }
-
-    true
+    SUPPORTED_IF_TYPES.contains(&row.Type)
+        && row.PhysicalAddressLength != 0
+        // 过滤层（WFP/QoS 等）镜像底层接口计数，排除以防重复放大候选。
+        && row.InterfaceAndOperStatusFlags._bitfield & FILTER_INTERFACE_FLAG == 0
 }
 
 fn wide_field_to_string(field: &[u16]) -> String {
@@ -389,31 +334,20 @@ fn wide_field_to_string(field: &[u16]) -> String {
 /// 虚拟网卡偏好（仅作偏好，全灭时由 `fill_candidates` 救回）：
 /// 优先 `HardwareInterface=false`，并以 `MIB_IF_ROW2` 的 `Alias`/`Description` 关键字启发式兜底。
 fn is_virtual_preferred_out(row: &MIB_IF_ROW2) -> bool {
-    if row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE_FLAG == 0 {
-        return true;
-    }
-    let alias = wide_field_to_string(&row.Alias);
-    let desc = wide_field_to_string(&row.Description);
-    is_virtual_friendly_name(&alias) || is_virtual_friendly_name(&desc)
+    row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE_FLAG == 0
+        || is_virtual_friendly_name(&wide_field_to_string(&row.Alias))
+        || is_virtual_friendly_name(&wide_field_to_string(&row.Description))
 }
 
 /// 名字启发式：只作**偏好**，不单独决定生死。
 /// 候选全灭时由 [`fill_candidates`] 的零候选救回忽略本偏好。
 fn is_virtual_friendly_name(name: &str) -> bool {
+    const VIRTUAL_KEYWORDS: [&str; 13] = [
+        "virtual", "vbox", "vmware", "hyper-v", "wsl", "tap", "vpn", "loopback", "teredo", "6to4",
+        "ppp", "kvm", "xen",
+    ];
     let name_lower = name.to_ascii_lowercase();
-    name_lower.contains("virtual")
-        || name_lower.contains("vbox")
-        || name_lower.contains("vmware")
-        || name_lower.contains("hyper-v")
-        || name_lower.contains("wsl")
-        || name_lower.contains("tap")
-        || name_lower.contains("vpn")
-        || name_lower.contains("loopback")
-        || name_lower.contains("teredo")
-        || name_lower.contains("6to4")
-        || name_lower.contains("ppp")
-        || name_lower.contains("kvm")
-        || name_lower.contains("xen")
+    VIRTUAL_KEYWORDS.iter().any(|kw| name_lower.contains(kw))
 }
 
 #[cfg(test)]

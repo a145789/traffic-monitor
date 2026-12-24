@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::System::Power::POWERBROADCAST_SETTING;
 use windows::Win32::System::RemoteDesktop::{
@@ -30,10 +30,10 @@ use crate::config::{
 };
 use crate::state::{
     CONSECUTIVE_ZERO_COUNT, MONITOR_FULLSCREEN, SUSPEND_REASON_MONITOR, SUSPEND_REASON_SESSION,
-    SUSPEND_REASON_SYSTEM, SUSPEND_REASONS, SuspendReasons, reset_network_backoff,
+    SUSPEND_REASON_SYSTEM, SUSPEND_REASONS, reset_network_backoff,
 };
 use crate::util::{diag, log_event, trim_working_set};
-use crate::window::get_taskbar_hwnd;
+use crate::window::{get_taskbar_hwnd, invalidate_window};
 
 thread_local! {
     /// `SUSPEND_REASON_MONITOR` 首次置位时刻（仅服务 MONITOR TTL，UI 线程读写）。
@@ -46,19 +46,11 @@ pub fn is_suspended() -> bool {
     SUSPEND_REASONS.is_suspended()
 }
 
-/// 挂起/全屏期间分层窗口表面可能被系统丢弃（显示模式变化、RDP 重连、DWM 重置），
-/// 而数值未变时增量重绘不会触发；恢复后强制整幅重绘以自愈陈旧画面。
-fn force_repaint(hwnd: HWND) {
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
-}
-
 pub fn suspend_system(hwnd: HWND, reason: u32) {
     let previous = SUSPEND_REASONS.suspend(reason);
     // TTL 起点只记首次置位：重复置位若刷新起点，持续的重复通知会把 TTL 无限推后。
     if reason == SUSPEND_REASON_MONITOR && previous & SUSPEND_REASON_MONITOR == 0 {
-        SUSPEND_SINCE.with(|c| c.set(Some(Instant::now())));
+        SUSPEND_SINCE.set(Some(Instant::now()));
     }
     // 进入挂起须清全屏位，防止恢复后 timer_plan 卡在「仅全屏检测」分支。
     MONITOR_FULLSCREEN.store(false, Ordering::Release);
@@ -69,61 +61,48 @@ pub fn suspend_system(hwnd: HWND, reason: u32) {
 }
 
 pub fn resume_system(hwnd: HWND, reason: u32) {
-    let was_suspended = SUSPEND_REASONS.is_suspended();
     let previous = SUSPEND_REASONS.resume(reason);
-    if !should_apply_resume_side_effects(previous, reason) {
-        return;
+    if should_apply_resume_side_effects(previous, reason) {
+        if reason == SUSPEND_REASON_MONITOR {
+            SUSPEND_SINCE.set(None);
+        }
+        if should_rebuild_baseline(previous, reason) {
+            reset_network_baseline();
+            reset_cpu_baseline();
+        }
+        reset_network_backoff();
+        resync_monitoring_timers(hwnd);
+        // 挂起期间分层窗口表面可能被丢弃，恢复后强制整幅重绘自愈陈旧画面。
+        invalidate_window(hwnd);
     }
-    if reason == SUSPEND_REASON_MONITOR {
-        SUSPEND_SINCE.with(|c| c.set(None));
-    }
-    if should_rebuild_baseline(was_suspended, &SUSPEND_REASONS) {
-        reset_network_baseline();
-        reset_cpu_baseline();
-    }
-    reset_network_backoff();
-    resync_monitoring_timers(hwnd);
-    force_repaint(hwnd);
 }
 
-/// 仅构成真实 paused→running 边沿时重建差分基线（防止多原因中途 resume 清空基线）。
-fn should_rebuild_baseline(was_suspended: bool, reasons: &SuspendReasons) -> bool {
-    was_suspended && !reasons.is_suspended()
-}
-
-/// 仅当本次原因位原本已置位才执行恢复副作用，避免重复/无前驱通知重置定时器与退避计数。
-/// 与 [`should_rebuild_baseline`] 正交，互不可替代。
+/// 仅当本次原因位原本已置位才执行恢复副作用（`previous` 为清除前位集），避免重复/无前驱通知重置定时器与退避计数。
 fn should_apply_resume_side_effects(previous: u32, reason: u32) -> bool {
     previous & reason != 0
 }
 
-/// 匹配两个显示器电源设置 GUID（legacy + Modern Standby 控制台显示状态；重复事件由位集幂等吸收）。
-fn is_display_power_setting(setting: &windows::core::GUID) -> bool {
-    *setting == GUID_MONITOR_POWER_ON || *setting == GUID_CONSOLE_DISPLAY_STATE
+/// 仅构成真实 paused→running 边沿（`previous` 非空且清除后无剩余原因）时重建差分基线，防止多原因中途 resume 清空基线。
+fn should_rebuild_baseline(previous: u32, reason: u32) -> bool {
+    previous != 0 && previous & !reason == 0
 }
 
 pub fn handle_power_broadcast(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match wparam.0 as u32 {
-        PBT_APMSUSPEND => {
-            suspend_system(hwnd, SUSPEND_REASON_SYSTEM);
-        }
-        PBT_APMRESUMEAUTOMATIC => {
-            resume_system(hwnd, SUSPEND_REASON_SYSTEM);
-        }
+        PBT_APMSUSPEND => suspend_system(hwnd, SUSPEND_REASON_SYSTEM),
+        PBT_APMRESUMEAUTOMATIC => resume_system(hwnd, SUSPEND_REASON_SYSTEM),
         PBT_POWERSETTINGCHANGE => {
-            let setting = lparam.0 as *const POWERBROADCAST_SETTING;
-            if !setting.is_null() {
-                // SAFETY: PBT_POWERSETTINGCHANGE 时 OS 保证 lparam 指向有效结构。
-                let setting_ref = unsafe { &*setting };
+            // SAFETY: PBT_POWERSETTINGCHANGE 时 OS 保证 lparam 为 null 或指向有效结构。
+            if let Some(setting) = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref() }
+                && (setting.PowerSetting == GUID_MONITOR_POWER_ON
+                    || setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE)
+                && setting.DataLength >= 1
+            {
                 // 数值含义：0 表示显示器关闭，其余（点亮/变暗）都按「可用」处理。
-                if is_display_power_setting(&setting_ref.PowerSetting)
-                    && setting_ref.DataLength >= 1
-                {
-                    if setting_ref.Data[0] != 0 {
-                        resume_system(hwnd, SUSPEND_REASON_MONITOR);
-                    } else {
-                        suspend_system(hwnd, SUSPEND_REASON_MONITOR);
-                    }
+                if setting.Data[0] != 0 {
+                    resume_system(hwnd, SUSPEND_REASON_MONITOR);
+                } else {
+                    suspend_system(hwnd, SUSPEND_REASON_MONITOR);
                 }
             }
         }
@@ -134,12 +113,8 @@ pub fn handle_power_broadcast(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRE
 
 pub fn handle_session_change(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     match wparam.0 as u32 {
-        WTS_SESSION_LOCK => {
-            suspend_system(hwnd, SUSPEND_REASON_SESSION);
-        }
-        WTS_SESSION_UNLOCK => {
-            resume_system(hwnd, SUSPEND_REASON_SESSION);
-        }
+        WTS_SESSION_LOCK => suspend_system(hwnd, SUSPEND_REASON_SESSION),
+        WTS_SESSION_UNLOCK => resume_system(hwnd, SUSPEND_REASON_SESSION),
         _ => {}
     }
     LRESULT(0)
@@ -149,19 +124,13 @@ fn monitor_ttl_reached(elapsed_secs: u64) -> bool {
     elapsed_secs >= SUSPEND_MONITOR_TTL_SECS
 }
 
-fn session_unlocked_confirmed(probe: Option<bool>) -> bool {
-    probe == Some(true)
-}
-
 /// 返回 `SUSPEND_REASON_MONITOR` 已置位秒数；若起点意外缺失则从此刻补记并返回 0（保守晚清）。
 fn monitor_suspended_secs() -> u64 {
-    SUSPEND_SINCE.with(|c| match c.get() {
-        Some(start) => start.elapsed().as_secs(),
-        None => {
-            c.set(Some(Instant::now()));
-            0
-        }
-    })
+    let Some(start) = SUSPEND_SINCE.get() else {
+        SUSPEND_SINCE.set(Some(Instant::now()));
+        return 0;
+    };
+    start.elapsed().as_secs()
 }
 
 /// 查询会话锁状态探针（`WTSSessionInfoEx.SessionFlags`）；不可用返回 `None`（保持挂起位）。
@@ -181,18 +150,15 @@ fn probe_session_unlocked() -> Option<bool> {
         )
         .ok()?;
     }
-    if buffer.is_null() {
-        return None;
-    }
+    let buffer = (!buffer.is_null()).then_some(buffer)?;
     let unlocked = if (bytes as usize) >= std::mem::size_of::<WTSINFOEXW>() {
         // SAFETY: 缓冲区已按 WTSINFOEXW 大小校验；`Level` 决定联合体的有效成员，
         // 只有 Level == 1 才读 WTSInfoExLevel1（否则该成员未初始化，不得求值）。
         unsafe {
             let info = &*buffer.0.cast::<WTSINFOEXW>();
-            if info.Level == 1 {
-                Some(info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32)
-            } else {
-                None
+            match info.Level {
+                1 => Some(info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32),
+                _ => None,
             }
         }
     } else {
@@ -203,21 +169,19 @@ fn probe_session_unlocked() -> Option<bool> {
     unlocked
 }
 
+/// 会话锁探针只有明确 `Some(true)` 才算已解锁；`None`/`false` 保持挂起位。
+fn is_unlocked(probe: Option<bool>) -> bool {
+    probe == Some(true)
+}
+
 /// 按原因真值源自愈陈旧挂起位（由恢复 tick 调用）：
 /// `SYSTEM` 自证（能跑定时器即已唤醒）、`SESSION` 查探针、`MONITOR` 按超长 TTL。
 /// 返回 true 表示本轮 TTL 清掉了 `MONITOR` 位（调用方须重武装显示器订阅）。
 pub fn heal_stale_suspend(hwnd: HWND) -> bool {
-    let mut monitor_healed = false;
+    // 恢复 tick 上 SYSTEM 位必为陈旧（挂起的机器不跑定时器）；未置位时 resume 幂等早退。
+    resume_system(hwnd, SUSPEND_REASON_SYSTEM);
 
-    if SUSPEND_REASONS.is_set(SUSPEND_REASON_SYSTEM) {
-        // 本函数只在恢复 tick 上运行：挂起的机器不跑定时器，故这里读到该位必为陈旧。
-        // 零 API、零超时、零误判，判据即 `is_set` 本身。
-        resume_system(hwnd, SUSPEND_REASON_SYSTEM);
-    }
-
-    if SUSPEND_REASONS.is_set(SUSPEND_REASON_SESSION)
-        && session_unlocked_confirmed(probe_session_unlocked())
-    {
+    if SUSPEND_REASONS.is_set(SUSPEND_REASON_SESSION) && is_unlocked(probe_session_unlocked()) {
         resume_system(hwnd, SUSPEND_REASON_SESSION);
     }
 
@@ -226,48 +190,30 @@ pub fn heal_stale_suspend(hwnd: HWND) -> bool {
     {
         log_event!("显示器挂起位超过 {SUSPEND_MONITOR_TTL_SECS}s 未见点亮通知，按 TTL 清位");
         resume_system(hwnd, SUSPEND_REASON_MONITOR);
-        monitor_healed = true;
+        return true;
     }
 
-    monitor_healed
+    false
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct TimerPlan {
     fullscreen: bool,
     network_interval: Option<u32>,
-    cpu_mem: bool,
-    auto_update: bool,
+    /// 监测类定时器（CPU/内存采样与自动更新）是否启用。
+    active: bool,
 }
 
 fn timer_plan(suspended: bool, fullscreen: bool, network_backoff: bool) -> TimerPlan {
-    if suspended {
-        return TimerPlan {
-            fullscreen: false,
-            network_interval: None,
-            cpu_mem: false,
-            auto_update: false,
-        };
-    }
-
-    if fullscreen {
-        return TimerPlan {
-            fullscreen: true,
-            network_interval: None,
-            cpu_mem: false,
-            auto_update: false,
-        };
-    }
-
+    let active = !suspended && !fullscreen;
     TimerPlan {
-        fullscreen: true,
-        network_interval: Some(if network_backoff {
+        fullscreen: !suspended,
+        network_interval: active.then_some(if network_backoff {
             TIMER_INTERVAL_NETWORK_BACKOFF
         } else {
             TIMER_INTERVAL_NETWORK
         }),
-        cpu_mem: true,
-        auto_update: true,
+        active,
     }
 }
 
@@ -279,48 +225,37 @@ fn current_timer_plan() -> TimerPlan {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CoreTimer {
-    Fullscreen,
-    Network,
-    CpuMem,
-}
+/// 核心定时器位；`CORE_TIMERS` 表每项带一位，`MissingTimers` 即这些位的并集。
+const CORE_FULLSCREEN: u8 = 1 << 0;
+const CORE_NETWORK: u8 = 1 << 1;
+const CORE_CPU_MEM: u8 = 1 << 2;
 
-impl CoreTimer {
-    fn timer_id(self) -> usize {
-        match self {
-            Self::Fullscreen => TIMER_ID_FULLSCREEN,
-            Self::Network => TIMER_ID_NETWORK,
-            Self::CpuMem => TIMER_ID_CPU_MEM,
-        }
+/// 核心定时器定长表：`(位, 定时器 ID, 日志名)`。
+const CORE_TIMERS: [(u8, usize, &str); 3] = [
+    (CORE_FULLSCREEN, TIMER_ID_FULLSCREEN, "全屏检测定时器"),
+    (CORE_NETWORK, TIMER_ID_NETWORK, "网络采样定时器"),
+    (CORE_CPU_MEM, TIMER_ID_CPU_MEM, "CPU/内存采样定时器"),
+];
+
+/// 计划给该核心定时器的间隔；`None` 表示计划不要求它运行。
+fn core_timer_interval(plan: &TimerPlan, bit: u8) -> Option<u32> {
+    match bit {
+        CORE_FULLSCREEN => plan.fullscreen.then_some(TIMER_INTERVAL_FULLSCREEN),
+        CORE_NETWORK => plan.network_interval,
+        CORE_CPU_MEM => plan.active.then_some(CPU_MEM_INTERVAL),
+        _ => None,
     }
 }
 
-/// 上一轮 `sync_monitoring_timers` 未能创建的核心定时器瞬态集合（与 `timer_plan` 三项对应）。
+/// 上一轮 `sync_monitoring_timers` 未能创建的核心定时器瞬态集合（位集，位定义见 `CORE_*`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct MissingTimers {
-    fullscreen: bool,
-    network: bool,
-    cpu_mem: bool,
-}
+pub struct MissingTimers(u8);
 
 impl MissingTimers {
-    pub const EMPTY: Self = Self {
-        fullscreen: false,
-        network: false,
-        cpu_mem: false,
-    };
+    pub const EMPTY: Self = Self(0);
 
     pub fn is_empty(self) -> bool {
-        !self.fullscreen && !self.network && !self.cpu_mem
-    }
-
-    fn mark(&mut self, timer: CoreTimer) {
-        match timer {
-            CoreTimer::Fullscreen => self.fullscreen = true,
-            CoreTimer::Network => self.network = true,
-            CoreTimer::CpuMem => self.cpu_mem = true,
-        }
+        self.0 == 0
     }
 }
 
@@ -331,13 +266,10 @@ thread_local! {
 
 /// 覆盖缺失集合；仅在集合变化且非空时记日志（防止周期重试刷屏）。
 fn register_missing_timers(missing: MissingTimers) {
-    MISSING_TIMERS.with(|c| {
-        let previous = c.get();
-        c.set(missing);
-        if previous != missing && !missing.is_empty() {
-            log_event!("监测定时器待补建集合: {missing:?}");
-        }
-    });
+    let previous = MISSING_TIMERS.with(|c| c.replace(missing));
+    if previous != missing && !missing.is_empty() {
+        log_event!("监测定时器待补建集合: {missing:?}");
+    }
 }
 
 /// 状态切换后的定时器同步入口：顺带补武装恢复 tick，执行同步并登记缺失集合。
@@ -349,34 +281,30 @@ pub fn resync_monitoring_timers(hwnd: HWND) -> MissingTimers {
 }
 
 /// 仅补建「计划要求且当前缺失」的核心定时器（计划变更后不再要求的缺失项自动丢弃）。
-fn missing_timer_plan(plan: &TimerPlan, missing: MissingTimers) -> Vec<(CoreTimer, u32)> {
-    let mut pending = Vec::new();
-    if plan.fullscreen && missing.fullscreen {
-        pending.push((CoreTimer::Fullscreen, TIMER_INTERVAL_FULLSCREEN));
-    }
-    if let Some(interval) = plan.network_interval
-        && missing.network
-    {
-        pending.push((CoreTimer::Network, interval));
-    }
-    if plan.cpu_mem && missing.cpu_mem {
-        pending.push((CoreTimer::CpuMem, CPU_MEM_INTERVAL));
-    }
-    pending
+fn pending_core_timers(
+    plan: &TimerPlan,
+    missing: MissingTimers,
+) -> impl Iterator<Item = (u8, usize, u32, &'static str)> {
+    CORE_TIMERS.into_iter().filter_map(move |(bit, id, label)| {
+        if missing.0 & bit == 0 {
+            return None;
+        }
+        core_timer_interval(plan, bit).map(|interval| (bit, id, interval, label))
+    })
 }
 
 /// 仅补建缺失定时器，严禁 `KillTimer`（避免单点失败时反复重置健康定时器饿死采样）。
 pub fn retry_missing_timers(hwnd: HWND) -> bool {
-    let registered = MISSING_TIMERS.with(|c| c.get());
+    let registered = MISSING_TIMERS.get();
     if registered.is_empty() {
         return true;
     }
     let plan = current_timer_plan();
     let mut still_missing = MissingTimers::EMPTY;
-    for (timer, interval) in missing_timer_plan(&plan, registered) {
-        if !set_coalescable_timer(hwnd, timer.timer_id(), interval) {
-            diag!("恢复调度: 补建监测定时器({}) 失败", timer.timer_id());
-            still_missing.mark(timer);
+    for (bit, id, interval, _) in pending_core_timers(&plan, registered) {
+        if !set_coalescable_timer(hwnd, id, interval) {
+            diag!("恢复调度: 补建监测定时器({id}) 失败");
+            still_missing.0 |= bit;
         }
     }
     register_missing_timers(still_missing);
@@ -389,46 +317,31 @@ pub fn sync_monitoring_timers(hwnd: HWND) -> MissingTimers {
 
     // SAFETY: hwnd 是主窗口句柄；移除不存在的定时器只会返回错误，不会破坏状态。
     unsafe {
-        KillTimer(Some(hwnd), TIMER_ID_NETWORK).ok();
-        KillTimer(Some(hwnd), TIMER_ID_CPU_MEM).ok();
-        KillTimer(Some(hwnd), TIMER_ID_FULLSCREEN).ok();
-        KillTimer(Some(hwnd), TIMER_ID_AUTO_UPDATE).ok();
+        for timer_id in [
+            TIMER_ID_NETWORK,
+            TIMER_ID_CPU_MEM,
+            TIMER_ID_FULLSCREEN,
+            TIMER_ID_AUTO_UPDATE,
+        ] {
+            KillTimer(Some(hwnd), timer_id).ok();
+        }
     }
 
-    let fullscreen_ok = if plan.fullscreen {
-        set_coalescable_timer(hwnd, TIMER_ID_FULLSCREEN, TIMER_INTERVAL_FULLSCREEN)
-    } else {
-        true
-    };
+    let mut missing = MissingTimers::EMPTY;
+    for (bit, id, label) in CORE_TIMERS {
+        if let Some(interval) = core_timer_interval(&plan, bit)
+            && !set_coalescable_timer(hwnd, id, interval)
+        {
+            missing.0 |= bit;
+            diag!("同步监测定时器失败: {label}({id}) 未创建");
+        }
+    }
 
-    let network_ok = plan
-        .network_interval
-        .is_none_or(|interval| set_coalescable_timer(hwnd, TIMER_ID_NETWORK, interval));
-    let cpu_mem_ok = if plan.cpu_mem {
-        set_coalescable_timer(hwnd, TIMER_ID_CPU_MEM, CPU_MEM_INTERVAL)
-    } else {
-        true
-    };
-
-    if plan.auto_update {
+    if plan.active {
         let _ = set_coalescable_timer(hwnd, TIMER_ID_AUTO_UPDATE, TIMER_INTERVAL_AUTO_UPDATE);
     }
 
-    if !fullscreen_ok {
-        diag!("同步监测定时器失败: 全屏检测定时器({TIMER_ID_FULLSCREEN}) 未创建");
-    }
-    if !network_ok {
-        diag!("同步监测定时器失败: 网络采样定时器({TIMER_ID_NETWORK}) 未创建");
-    }
-    if !cpu_mem_ok {
-        diag!("同步监测定时器失败: CPU/内存采样定时器({TIMER_ID_CPU_MEM}) 未创建");
-    }
-
-    MissingTimers {
-        fullscreen: !fullscreen_ok,
-        network: !network_ok,
-        cpu_mem: !cpu_mem_ok,
-    }
+    missing
 }
 
 fn set_coalescable_timer(hwnd: HWND, timer_id: usize, interval: u32) -> bool {
@@ -456,25 +369,25 @@ fn on_fullscreen_edge(hwnd: HWND, was: bool, now: bool) {
     }
     resync_monitoring_timers(hwnd);
     if !now {
-        force_repaint(hwnd);
+        // 全屏期间分层窗口表面可能被丢弃，离开全屏后强制整幅重绘自愈陈旧画面。
+        invalidate_window(hwnd);
     }
 }
 
 pub fn check_fullscreen(hwnd: HWND) {
-    let foreground = unsafe { GetForegroundWindow() };
-    let is_invalid = foreground.is_invalid();
-    let is_desktop_or_shell =
-        unsafe { GetDesktopWindow() == foreground || GetShellWindow() == foreground };
+    let fg = unsafe { GetForegroundWindow() };
+    let was = MONITOR_FULLSCREEN.load(Ordering::Acquire);
+    let is_desktop_or_shell = unsafe { GetDesktopWindow() == fg || GetShellWindow() == fg };
 
-    if is_invalid || is_desktop_or_shell || foreground == hwnd {
-        on_fullscreen_edge(hwnd, MONITOR_FULLSCREEN.load(Ordering::Acquire), false);
+    if fg.is_invalid() || is_desktop_or_shell || fg == hwnd {
+        on_fullscreen_edge(hwnd, was, false);
         return;
     }
 
     let mut rect = RECT::default();
-    let _ = unsafe { GetWindowRect(foreground, &mut rect) };
+    let _ = unsafe { GetWindowRect(fg, &mut rect) };
 
-    let hmon_fg = unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) };
+    let hmon_fg = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
     let mut mi_fg = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -482,28 +395,14 @@ pub fn check_fullscreen(hwnd: HWND) {
     // SAFETY: cbSize 已设；GetMonitorInfoW 写入 mi_fg。
     let fg_ok = unsafe { GetMonitorInfoW(hmon_fg, &mut mi_fg) };
 
-    let is_full = if fg_ok.as_bool() {
-        let mon_rect = mi_fg.rcMonitor;
-        rect.left == mon_rect.left
-            && rect.top == mon_rect.top
-            && rect.right == mon_rect.right
-            && rect.bottom == mon_rect.bottom
-    } else {
-        false
-    };
+    let is_full = fg_ok.as_bool() && rect == mi_fg.rcMonitor;
 
-    let same_monitor = match get_taskbar_hwnd() {
-        Some(h_taskbar) => {
-            let hmon_tb = unsafe { MonitorFromWindow(h_taskbar, MONITOR_DEFAULTTONEAREST) };
-            hmon_fg == hmon_tb
-        }
-        // 任务栏暂不存在（Explorer 重启竞态）：保留上次全屏状态，等下轮重判。
-        None => return,
+    // 任务栏暂不存在（Explorer 重启竞态）：保留上次全屏状态，等下轮重判。
+    let Some(h_taskbar) = get_taskbar_hwnd() else {
+        return;
     };
-
-    let was = MONITOR_FULLSCREEN.load(Ordering::Acquire);
-    let should_suspend = is_full && same_monitor;
-    on_fullscreen_edge(hwnd, was, should_suspend);
+    let hmon_tb = unsafe { MonitorFromWindow(h_taskbar, MONITOR_DEFAULTTONEAREST) };
+    on_fullscreen_edge(hwnd, was, is_full && hmon_fg == hmon_tb);
 }
 
 /// # Safety
@@ -511,18 +410,16 @@ pub fn check_fullscreen(hwnd: HWND) {
 /// 须精确相等，禁止改为前缀匹配。
 pub unsafe fn is_immersive_color_set(lparam: LPARAM) -> bool {
     let ptr = lparam.0 as *const u16;
-    if ptr.is_null() {
-        return false;
-    }
-    // SAFETY: 调用者保证 ptr 指向有效的 NUL 结尾 UTF-16 序列；非法 UTF-16 只返回 Err，
+    // SAFETY: 非 null 时调用者保证 ptr 指向有效的 NUL 结尾 UTF-16 序列；非法 UTF-16 只返回 Err，
     // 与「不等于字面量」同判 false。
-    unsafe { PCWSTR(ptr).to_string() }.is_ok_and(|s| s == "ImmersiveColorSet")
+    !ptr.is_null() && unsafe { PCWSTR(ptr).to_string() }.is_ok_and(|s| s == "ImmersiveColorSet")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::AUTO_CHECK_COOLDOWN_SECS;
+    use crate::state::SuspendReasons;
     use windows::Win32::Foundation::LPARAM;
 
     #[test]
@@ -554,23 +451,20 @@ mod tests {
         state.suspend(SUSPEND_REASON_SYSTEM);
         state.suspend(SUSPEND_REASON_SESSION);
 
-        let was = state.is_suspended();
-        state.resume(SUSPEND_REASON_SYSTEM);
+        let previous = state.resume(SUSPEND_REASON_SYSTEM);
         assert!(
-            !should_rebuild_baseline(was, &state),
+            !should_rebuild_baseline(previous, SUSPEND_REASON_SYSTEM),
             "SESSION 仍暂停，中途 resume 不得触发基线重建"
         );
 
-        let was = state.is_suspended();
-        state.resume(SUSPEND_REASON_SESSION);
+        let previous = state.resume(SUSPEND_REASON_SESSION);
         assert!(
-            should_rebuild_baseline(was, &state),
+            should_rebuild_baseline(previous, SUSPEND_REASON_SESSION),
             "清掉最后一个原因位才构成恢复边沿"
         );
 
-        let was = state.is_suspended();
-        state.resume(SUSPEND_REASON_SESSION);
-        assert!(!should_rebuild_baseline(was, &state));
+        let previous = state.resume(SUSPEND_REASON_SESSION);
+        assert!(!should_rebuild_baseline(previous, SUSPEND_REASON_SESSION));
     }
 
     #[test]
@@ -598,6 +492,19 @@ mod tests {
     }
 
     #[test]
+    fn test_session_unlocked_confirmed_requires_explicit_unlock() {
+        assert!(!is_unlocked(None));
+        assert!(!is_unlocked(Some(false)));
+        assert!(is_unlocked(Some(true)));
+    }
+
+    #[test]
+    fn test_monitor_ttl_reached_boundary() {
+        assert!(!monitor_ttl_reached(SUSPEND_MONITOR_TTL_SECS - 1));
+        assert!(monitor_ttl_reached(SUSPEND_MONITOR_TTL_SECS));
+    }
+
+    #[test]
     fn auto_update_poll_interval_must_be_far_below_cooldown() {
         // 轮询间隔须远小于冷却时长（以上界 1/10 钉死），避免状态切换重建定时器导致无限推迟。
         assert!(u64::from(TIMER_INTERVAL_AUTO_UPDATE) <= AUTO_CHECK_COOLDOWN_SECS * 1000 / 10);
@@ -610,8 +517,7 @@ mod tests {
             TimerPlan {
                 fullscreen: false,
                 network_interval: None,
-                cpu_mem: false,
-                auto_update: false,
+                active: false,
             }
         );
     }
@@ -621,8 +527,7 @@ mod tests {
         let plan = timer_plan(false, true, false);
         assert!(plan.fullscreen);
         assert_eq!(plan.network_interval, None);
-        assert!(!plan.cpu_mem);
-        assert!(!plan.auto_update);
+        assert!(!plan.active);
     }
 
     #[test]
@@ -630,86 +535,74 @@ mod tests {
         let plan = timer_plan(false, false, true);
         assert!(plan.fullscreen);
         assert_eq!(plan.network_interval, Some(TIMER_INTERVAL_NETWORK_BACKOFF));
-        assert!(plan.cpu_mem);
-        assert!(plan.auto_update);
+        assert!(plan.active);
     }
 
     #[test]
     fn test_timer_plan_normal_online_uses_regular_network_interval() {
         let plan = timer_plan(false, false, false);
         assert_eq!(plan.network_interval, Some(TIMER_INTERVAL_NETWORK));
-        assert!(plan.cpu_mem);
-        assert!(plan.auto_update);
+        assert!(plan.active);
     }
 
     #[test]
-    fn test_session_unlocked_confirmed_requires_explicit_unlock() {
-        assert!(!session_unlocked_confirmed(None));
-        assert!(!session_unlocked_confirmed(Some(false)));
-        assert!(session_unlocked_confirmed(Some(true)));
-    }
-
-    #[test]
-    fn test_monitor_ttl_reached_boundary() {
-        assert!(!monitor_ttl_reached(SUSPEND_MONITOR_TTL_SECS - 1));
-        assert!(monitor_ttl_reached(SUSPEND_MONITOR_TTL_SECS));
-    }
-
-    #[test]
-    fn test_missing_timer_plan_only_covers_wanted_and_missing() {
-        assert!(
-            missing_timer_plan(&timer_plan(false, false, false), MissingTimers::EMPTY).is_empty()
-        );
-
-        let all_missing = MissingTimers {
-            fullscreen: true,
-            network: true,
-            cpu_mem: true,
+    fn test_pending_core_timers_only_covers_wanted_and_missing() {
+        let all_missing = MissingTimers(CORE_FULLSCREEN | CORE_NETWORK | CORE_CPU_MEM);
+        let pending = |plan: TimerPlan, missing: MissingTimers| -> Vec<(u8, usize, u32)> {
+            pending_core_timers(&plan, missing)
+                .map(|(bit, id, interval, _)| (bit, id, interval))
+                .collect()
         };
 
-        assert!(missing_timer_plan(&timer_plan(true, false, false), all_missing).is_empty());
-
+        assert!(pending(timer_plan(false, false, false), MissingTimers::EMPTY).is_empty());
+        assert!(pending(timer_plan(true, false, false), all_missing).is_empty());
         assert_eq!(
-            missing_timer_plan(
-                &timer_plan(false, false, true),
-                MissingTimers {
-                    network: true,
-                    ..MissingTimers::EMPTY
-                }
-            ),
-            vec![(CoreTimer::Network, TIMER_INTERVAL_NETWORK_BACKOFF)]
+            pending(timer_plan(false, false, true), MissingTimers(CORE_NETWORK)),
+            vec![(
+                CORE_NETWORK,
+                TIMER_ID_NETWORK,
+                TIMER_INTERVAL_NETWORK_BACKOFF
+            )]
         );
-
         assert_eq!(
-            missing_timer_plan(&timer_plan(false, true, false), all_missing),
-            vec![(CoreTimer::Fullscreen, TIMER_INTERVAL_FULLSCREEN)]
+            pending(timer_plan(false, true, false), all_missing),
+            vec![(
+                CORE_FULLSCREEN,
+                TIMER_ID_FULLSCREEN,
+                TIMER_INTERVAL_FULLSCREEN
+            )]
         );
     }
 
     #[test]
-    fn test_missing_timers_components_round_trip() {
-        let fullscreen = MissingTimers {
-            fullscreen: true,
-            ..MissingTimers::EMPTY
-        };
-        let network = MissingTimers {
-            network: true,
-            ..MissingTimers::EMPTY
-        };
-        let cpu_mem = MissingTimers {
-            cpu_mem: true,
-            ..MissingTimers::EMPTY
-        };
-        for (timer, expected) in [
-            (CoreTimer::Fullscreen, fullscreen),
-            (CoreTimer::Network, network),
-            (CoreTimer::CpuMem, cpu_mem),
-        ] {
-            assert!(!expected.is_empty(), "{expected:?} 必须判为非空");
-            let mut missing = MissingTimers::EMPTY;
-            missing.mark(timer);
-            assert_eq!(missing, expected, "{timer:?} 只能点亮自己那一项");
-        }
+    fn test_missing_timers_bitset_is_empty_only_without_bits() {
         assert!(MissingTimers::EMPTY.is_empty());
+        for bit in [CORE_FULLSCREEN, CORE_NETWORK, CORE_CPU_MEM] {
+            assert!(!MissingTimers(bit).is_empty());
+        }
+    }
+
+    #[test]
+    fn test_missing_timers_bitset_mark_and_union() {
+        let components = [
+            (CORE_FULLSCREEN, MissingTimers(CORE_FULLSCREEN)),
+            (CORE_NETWORK, MissingTimers(CORE_NETWORK)),
+            (CORE_CPU_MEM, MissingTimers(CORE_CPU_MEM)),
+        ];
+        let mut accumulated = MissingTimers::EMPTY;
+        for (bit, expected) in components {
+            assert!(!expected.is_empty(), "{expected:?} 必须判为非空");
+            assert_eq!(bit.count_ones(), 1, "{bit:#x} 必须只占一位");
+            let mut missing = MissingTimers::EMPTY;
+            missing.0 |= bit;
+            assert_eq!(missing, expected, "{bit:#x} 只能点亮自己那一项");
+            accumulated.0 |= bit;
+        }
+        assert_eq!(
+            accumulated,
+            MissingTimers(CORE_FULLSCREEN | CORE_NETWORK | CORE_CPU_MEM),
+            "累积位并集应等于三个核心位的完整集合"
+        );
+        assert_eq!(accumulated.0.count_ones(), 3, "三个核心定时器位不得重叠");
     }
 }

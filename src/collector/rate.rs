@@ -23,8 +23,13 @@ pub(super) fn select_winner_interface(
     let mut best_speed_down: u32 = 0;
     let mut best_speed_up: u32 = 0;
 
-    for (luid, (in_octets, out_octets)) in current_data {
-        if let Some(prev) = history.get(luid) {
+    for (&luid, &(in_octets, out_octets)) in current_data {
+        let sample = Sample {
+            in_octets,
+            out_octets,
+            sampled_at: now,
+        };
+        if let Some(prev) = history.insert(luid, sample) {
             let elapsed_ms = now.saturating_duration_since(prev.sampled_at).as_millis() as u64;
             let speed_down =
                 normalize_bytes_per_sec(in_octets.saturating_sub(prev.in_octets), elapsed_ms);
@@ -38,17 +43,6 @@ pub(super) fn select_winner_interface(
                 best_speed_up = speed_up;
             }
         }
-    }
-
-    for (luid, (in_octets, out_octets)) in current_data {
-        history.insert(
-            *luid,
-            Sample {
-                in_octets: *in_octets,
-                out_octets: *out_octets,
-                sampled_at: now,
-            },
-        );
     }
     history.retain(|luid, _| current_data.contains_key(luid));
 

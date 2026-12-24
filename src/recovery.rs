@@ -4,7 +4,6 @@
 use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use crate::config::{
@@ -18,8 +17,8 @@ use crate::suspend::{heal_stale_suspend, retry_missing_timers};
 use crate::tray::ensure_tray_icon;
 use crate::util::{clear_failure, diag, log_event, report_failure_once};
 use crate::window::{
-    align_window_size_to, embed_in_taskbar, invalidate_last_rect, resize_embedded_window,
-    watchdog_hwnd,
+    align_window_size_to, embed_in_taskbar, invalidate_last_rect, invalidate_window,
+    resize_embedded_window, watchdog_hwnd,
 };
 
 thread_local! {
@@ -30,7 +29,8 @@ thread_local! {
     /// 恢复 tick 武装三态；写：`set_recovery_interval` / `disarm_recovery_timer`；读：`ensure_recovery_timer`（UI 线程）。
     static RECOVERY_ARM: std::cell::Cell<RecoveryArm> =
         const { std::cell::Cell::new(RecoveryArm::DisarmedUnlogged) };
-    /// 上次 DPI 事务失败原因（同因去重，避免脏位期间每秒刷日志）；写/读：`report/clear_dpi_failure`（UI 线程）。
+    /// 上次 DPI 事务失败原因（同因去重，避免脏位期间每秒刷日志）；
+    /// 写：`report_dpi_failure`（经 `util::report_failure_once`）；清：`recover_dpi`（经 `util::clear_failure`）；UI 线程。
     static LAST_DPI_FAILURE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -150,21 +150,14 @@ fn run_recovery() -> bool {
     let Some(hwnd) = live_main_hwnd() else {
         return true;
     };
-    let mut all_ok = true;
 
     // `sync_dpi` 同时承担探针与事务：主窗口 tick 在挂起/全屏态可能不存在，恢复调度是
     // 这些状态下唯一仍活着的周期入口。返回 false 且脏位仍在 = 事务失败。
-    if !sync_dpi(hwnd) && DPI_DIRTY.load(Ordering::Acquire) {
-        all_ok = false;
-    }
-    if !retry_missing_timers(hwnd) {
-        all_ok = false;
-    }
+    let dpi_ok = sync_dpi(hwnd) || !DPI_DIRTY.load(Ordering::Acquire);
+    let timers_ok = retry_missing_timers(hwnd);
     // 托盘图标与会话通知都是一次性注册：失败后除 Explorer 重建外无人重试，而
     // Explorer 可能整场会话都不重启。真值源为空即静默补做一次，失败计入退避。
-    if !rearm_tray_and_session_capabilities(hwnd).all_ok() {
-        all_ok = false;
-    }
+    let (tray_ok, session_ok) = (ensure_tray_icon(hwnd), ensure_session_notification(hwnd));
 
     if heal_stale_suspend(hwnd) {
         // TTL 清位等价于本进程承认「可能漏掉了一次点亮通知」：先撤销再重新订阅。
@@ -174,28 +167,7 @@ fn run_recovery() -> bool {
         ensure_power_notifications(hwnd);
     }
 
-    all_ok
-}
-
-/// 逐项报告一次性注册能力补做结果（便于测试独立断言两项，不互相掩盖）。
-#[derive(Debug)]
-struct CapabilityRearm {
-    tray: bool,
-    session: bool,
-}
-
-impl CapabilityRearm {
-    fn all_ok(&self) -> bool {
-        self.tray && self.session
-    }
-}
-
-/// 静默补做缺失的托盘图标与会话通知（先判空真值源再注册，失败计入退避）。
-fn rearm_tray_and_session_capabilities(hwnd: HWND) -> CapabilityRearm {
-    CapabilityRearm {
-        tray: ensure_tray_icon(hwnd),
-        session: ensure_session_notification(hwnd),
-    }
+    dpi_ok && timers_ok && tray_ok && session_ok
 }
 
 fn report_dpi_failure(reason: &str) {
@@ -203,10 +175,6 @@ fn report_dpi_failure(reason: &str) {
         diag!("DPI 恢复: {reason}");
         log_event!("DPI 恢复: {reason}");
     }
-}
-
-fn clear_dpi_failure() {
-    clear_failure(&LAST_DPI_FAILURE);
 }
 
 /// DPI 事务唯一入口（广播转发与周期探针共用；嵌入后靠周期探针为主路径）。
@@ -231,16 +199,13 @@ pub(crate) fn sync_dpi(hwnd: HWND) -> bool {
 pub(crate) fn recover_dpi(hwnd: HWND) -> bool {
     // 已同步时跳过重建；`None`（渲染器未初始化）与 `Some(false)` 都走重建路径，
     // 后者会由 `with_renderer` 的空转把结果如实报成失败。
-    let mut dpi_updated = matches!(crate::renderer::bitmap_dpi_matches(hwnd), Some(true));
+    let already_synced = matches!(crate::renderer::bitmap_dpi_matches(hwnd), Some(true));
+    let mut dpi_updated = already_synced;
     let mut bitmap_size = (0, 0);
-    if !dpi_updated {
-        crate::renderer::with_renderer(|r| {
-            dpi_updated = r.update_dpi(hwnd);
-            bitmap_size = r.bitmap_size();
-        });
-    } else {
-        crate::renderer::with_renderer(|r| bitmap_size = r.bitmap_size());
-    }
+    crate::renderer::with_renderer(|r| {
+        dpi_updated = already_synced || r.update_dpi(hwnd);
+        bitmap_size = r.bitmap_size();
+    });
     if !dpi_updated {
         report_dpi_failure("重建位图/字体失败，保持脏位等待下一轮");
         return false;
@@ -253,21 +218,17 @@ pub(crate) fn recover_dpi(hwnd: HWND) -> bool {
         return false;
     }
 
-    clear_dpi_failure();
+    clear_failure(&LAST_DPI_FAILURE);
     invalidate_last_rect();
     DPI_DIRTY.store(false, Ordering::Release);
-    // SAFETY: hwnd 是本线程有效的主窗口句柄；InvalidateRect 只把该窗口标记为待重绘，
-    // 不转移所有权，也不要求调用方内存在返回后继续存活。
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
+    invalidate_window(hwnd);
     true
 }
 
 #[cfg(test)]
 mod tests {
 
-    use super::{RecoveryArm, arm_attempt_outcome, rearm_tray_and_session_capabilities};
+    use super::{RecoveryArm, arm_attempt_outcome};
 
     #[test]
     fn arm_attempt_outcome_logs_first_failure_of_each_sequence_only() {
@@ -291,7 +252,7 @@ mod tests {
 
     #[test]
     fn dpi_failure_reason_dedupes_and_resets() {
-        super::clear_dpi_failure();
+        super::clear_failure(&super::LAST_DPI_FAILURE);
         assert_eq!(super::LAST_DPI_FAILURE.with(|c| c.borrow().clone()), None);
 
         super::report_dpi_failure("提交窗口几何失败: 找不到 Shell_TrayWnd");
@@ -312,7 +273,7 @@ mod tests {
             Some("重建位图/字体失败，保持脏位等待下一轮".to_string())
         );
 
-        super::clear_dpi_failure();
+        super::clear_failure(&super::LAST_DPI_FAILURE);
         assert_eq!(super::LAST_DPI_FAILURE.with(|c| c.borrow().clone()), None);
     }
 
@@ -325,19 +286,13 @@ mod tests {
 
         // 无效句柄下两项注册必败，逐项断言避免恢复表遗漏被掩盖。
         let bogus = HWND(0x0BAD_F00D as *mut _);
-        let rearmed = rearm_tray_and_session_capabilities(bogus);
-        assert!(
-            !rearmed.tray,
-            "托盘缺失时本轮必须尝试补建并如实报告失败: {rearmed:?}"
+        let (tray, session) = (
+            crate::tray::ensure_tray_icon(bogus),
+            crate::power::ensure_session_notification(bogus),
         );
-        assert!(
-            !rearmed.session,
-            "会话通知缺失时本轮必须尝试补注册并如实报告失败: {rearmed:?}"
-        );
-        assert!(
-            !rearmed.all_ok(),
-            "任一项补做失败都不得报告为全部就位: {rearmed:?}"
-        );
+        assert!(!tray, "托盘缺失时本轮必须尝试补建并如实报告失败");
+        assert!(!session, "会话通知缺失时本轮必须尝试补注册并如实报告失败");
+        assert!(!(tray && session), "任一项补做失败都不得报告为全部就位");
 
         assert_eq!(
             crate::tray::tray_owner(),
@@ -351,19 +306,19 @@ mod tests {
         );
 
         crate::power::store_session_notify_raw(bogus);
-        let rearmed = rearm_tray_and_session_capabilities(bogus);
-        assert!(
-            rearmed.session,
-            "句柄非空 ⇒ 本轮无需补注册，应报告为已就位: {rearmed:?}"
+        let (tray, session) = (
+            crate::tray::ensure_tray_icon(bogus),
+            crate::power::ensure_session_notification(bogus),
         );
+        assert!(session, "句柄非空 ⇒ 本轮无需补注册，应报告为已就位");
         assert_eq!(
             crate::power::session_notify_hwnd(),
             Some(bogus),
             "已就位时不得改写会话通知句柄"
         );
         assert!(
-            !rearmed.all_ok(),
-            "托盘仍缺失时不得因会话通知已就位而报告全部就位: {rearmed:?}"
+            !(tray && session),
+            "托盘仍缺失时不得因会话通知已就位而报告全部就位"
         );
         // 收尾清掉预置句柄：注销对未真实注册的句柄只会失败并返回，无副作用。
         crate::power::unregister_session_notification();

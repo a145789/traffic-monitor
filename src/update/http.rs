@@ -9,145 +9,104 @@ use crate::util::{to_wide, win32_code_from_hresult};
 
 const HTTP_OK: u32 = 200;
 
-struct WinHttpHandles {
-    h_request: *mut std::ffi::c_void,
-    h_connect: *mut std::ffi::c_void,
-    h_session: *mut std::ffi::c_void,
-}
-
-impl Drop for WinHttpHandles {
-    fn drop(&mut self) {
-        // SAFETY: 三个字段非空即为已移入本结构体的 WinHttpOpen/Connect/OpenRequest 成功句柄，
-        // 本结构体是唯一持有者；Drop 只执行一次，空指针跳过，非空者各以 WinHttpCloseHandle 配对释放一次。
-        unsafe {
-            if !self.h_request.is_null() {
-                let _ = WinHttpCloseHandle(self.h_request);
-            }
-            if !self.h_connect.is_null() {
-                let _ = WinHttpCloseHandle(self.h_connect);
-            }
-            if !self.h_session.is_null() {
-                let _ = WinHttpCloseHandle(self.h_session);
-            }
-        }
-    }
-}
-
 fn friendly_error(op: &str, err: windows::core::Error) -> String {
     let hresult = err.code().0 as u32;
     let detail = match win32_code_from_hresult(hresult) {
-        Some(ERROR_WINHTTP_TIMEOUT) => "连接超时 (ERROR_WINHTTP_TIMEOUT)".to_string(),
-        Some(ERROR_WINHTTP_NAME_NOT_RESOLVED) => {
-            "域名解析失败 (ERROR_WINHTTP_NAME_NOT_RESOLVED)".to_string()
-        }
-        Some(ERROR_WINHTTP_CANNOT_CONNECT) => {
-            "无法连接到服务器 (ERROR_WINHTTP_CANNOT_CONNECT)".to_string()
-        }
-        Some(ERROR_WINHTTP_CONNECTION_ERROR) => {
-            "连接异常终止 (ERROR_WINHTTP_CONNECTION_ERROR)".to_string()
-        }
-        Some(ERROR_WINHTTP_SECURE_FAILURE) => "安全连接失败 (SSL/TLS 证书校验失败)".to_string(),
-        Some(code) if code == ERROR_ACCESS_DENIED.0 => "拒绝访问 (ACCESS_DENIED)".to_string(),
-        _ => format!("系统错误码: 0x{hresult:08X}"),
+        Some(ERROR_WINHTTP_TIMEOUT) => "连接超时 (ERROR_WINHTTP_TIMEOUT)",
+        Some(ERROR_WINHTTP_NAME_NOT_RESOLVED) => "域名解析失败 (ERROR_WINHTTP_NAME_NOT_RESOLVED)",
+        Some(ERROR_WINHTTP_CANNOT_CONNECT) => "无法连接到服务器 (ERROR_WINHTTP_CANNOT_CONNECT)",
+        Some(ERROR_WINHTTP_CONNECTION_ERROR) => "连接异常终止 (ERROR_WINHTTP_CONNECTION_ERROR)",
+        Some(ERROR_WINHTTP_SECURE_FAILURE) => "安全连接失败 (SSL/TLS 证书校验失败)",
+        Some(code) if code == ERROR_ACCESS_DENIED.0 => "拒绝访问 (ACCESS_DENIED)",
+        _ => return format!("{op}失败: 系统错误码: 0x{hresult:08X}"),
     };
     format!("{op}失败: {detail}")
 }
 
 /// 已验证 200 的 GET 响应：建连到验状态码的唯一实现是 `open`，上限约束与分块读取的唯一实现是
 /// `for_each_chunk`，两抓取函数只提供消费闭包。按值收 `self` 表示响应流是一次性消费。
+#[derive(Default)]
 struct HttpGet {
-    handles: WinHttpHandles,
+    h_request: *mut std::ffi::c_void,
+    h_connect: *mut std::ffi::c_void,
+    h_session: *mut std::ffi::c_void,
+}
+
+impl Drop for HttpGet {
+    fn drop(&mut self) {
+        // SAFETY: 三个字段非空即为已移入本结构体的 WinHttpOpen/Connect/OpenRequest 成功句柄，
+        // 本结构体是唯一持有者；Drop 只执行一次，空指针跳过，非空者各以 WinHttpCloseHandle 配对释放一次。
+        unsafe {
+            for handle in [self.h_request, self.h_connect, self.h_session] {
+                if !handle.is_null() {
+                    let _ = WinHttpCloseHandle(handle);
+                }
+            }
+        }
+    }
 }
 
 impl HttpGet {
     fn open(host: &str, path: &str) -> Result<Self, String> {
+        let last_error = |op: &str| friendly_error(op, windows::core::Error::from_thread());
         let agent = to_wide(APP_TITLE);
         let host_wide = to_wide(host);
         let path_wide = to_wide(path);
+        let mut get = Self::default();
 
-        let mut handles = WinHttpHandles {
-            h_request: std::ptr::null_mut(),
-            h_connect: std::ptr::null_mut(),
-            h_session: std::ptr::null_mut(),
-        };
-
-        // SAFETY: agent 为 NUL 终止宽字符串；失败返回 null。
-        handles.h_session = unsafe {
-            WinHttpOpen(
+        // SAFETY: agent/host_wide/path_wide 均为 NUL 终止宽字符串且在本函数返回前存活；
+        // 各输出参数指向本地有效变量；调用失败返回 null/Err，非空句柄移入 get 由 Drop 配对释放。
+        unsafe {
+            get.h_session = WinHttpOpen(
                 Some(&PCWSTR(agent.as_ptr())),
                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 None,
                 None,
                 0,
-            )
-        };
-        if handles.h_session.is_null() {
-            return Err(friendly_error(
-                "初始化网络库",
-                windows::core::Error::from_thread(),
-            ));
-        }
+            );
+            if get.h_session.is_null() {
+                return Err(last_error("初始化网络库"));
+            }
 
-        // 超时设置失败直接早退，防止退回 WinHTTP 默认超时。
-        unsafe {
+            // 超时设置失败直接早退，防止退回 WinHTTP 默认超时。
             WinHttpSetTimeouts(
-                handles.h_session,
+                get.h_session,
                 HTTP_TIMEOUT_MS,
                 HTTP_TIMEOUT_MS,
                 HTTP_TIMEOUT_MS,
                 HTTP_TIMEOUT_MS,
             )
             .map_err(|e| friendly_error("设置网络超时", e))?;
-        }
 
-        let port = INTERNET_DEFAULT_HTTPS_PORT;
+            let port = INTERNET_DEFAULT_HTTPS_PORT;
+            get.h_connect = WinHttpConnect(get.h_session, PCWSTR(host_wide.as_ptr()), port, 0);
+            if get.h_connect.is_null() {
+                return Err(last_error("建立网络连接"));
+            }
 
-        // SAFETY: h_session 有效；host_wide 为 NUL 终止宽字符串；失败返回 null。
-        handles.h_connect =
-            unsafe { WinHttpConnect(handles.h_session, PCWSTR(host_wide.as_ptr()), port, 0) };
-        if handles.h_connect.is_null() {
-            return Err(friendly_error(
-                "建立网络连接",
-                windows::core::Error::from_thread(),
-            ));
-        }
-
-        // SAFETY: h_connect 有效；path_wide 为 NUL 终止宽字符串；其余取安全默认值。
-        handles.h_request = unsafe {
-            WinHttpOpenRequest(
-                handles.h_connect,
+            get.h_request = WinHttpOpenRequest(
+                get.h_connect,
                 w!("GET"),
                 PCWSTR(path_wide.as_ptr()),
                 None,
                 None,
                 std::ptr::null(),
                 WINHTTP_FLAG_SECURE,
-            )
-        };
-        if handles.h_request.is_null() {
-            return Err(friendly_error(
-                "创建网络请求",
-                windows::core::Error::from_thread(),
-            ));
-        }
+            );
+            if get.h_request.is_null() {
+                return Err(last_error("创建网络请求"));
+            }
 
-        // SAFETY: h_request 有效；GET 无附加缓冲区；响应缓冲由 API 内部分配。
-        unsafe {
-            WinHttpSendRequest(handles.h_request, None, Some(std::ptr::null()), 0, 0, 0)
+            // GET 无附加缓冲区；响应缓冲由 API 内部分配。
+            WinHttpSendRequest(get.h_request, None, Some(std::ptr::null()), 0, 0, 0)
                 .map_err(|e| friendly_error("发送网络请求", e))?;
-        }
-        unsafe {
-            WinHttpReceiveResponse(handles.h_request, std::ptr::null_mut())
+            WinHttpReceiveResponse(get.h_request, std::ptr::null_mut())
                 .map_err(|e| friendly_error("接收网络响应", e))?;
-        }
 
-        let mut status_code: u32 = 0;
-        let mut status_code_size = std::mem::size_of::<u32>() as u32;
-
-        // SAFETY: h_request 有效；&mut status_code 提供有效的 u32 缓冲区。
-        unsafe {
+            let mut status_code: u32 = 0;
+            let mut status_code_size = std::mem::size_of::<u32>() as u32;
             WinHttpQueryHeaders(
-                handles.h_request,
+                get.h_request,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 None,
                 Some(&mut status_code as *mut u32 as *mut _),
@@ -155,13 +114,12 @@ impl HttpGet {
                 std::ptr::null_mut(),
             )
             .map_err(|e| friendly_error("获取响应状态码", e))?;
+            if status_code != HTTP_OK {
+                return Err(format!("HTTP 状态码错误: {status_code}"));
+            }
         }
 
-        if status_code != HTTP_OK {
-            return Err(format!("HTTP 状态码错误: {status_code}"));
-        }
-
-        Ok(Self { handles })
+        Ok(get)
     }
 
     fn for_each_chunk<E: From<String>>(
@@ -176,7 +134,7 @@ impl HttpGet {
 
             // SAFETY: h_request 有效；&mut available 是有效的 u32 输出参数。
             unsafe {
-                WinHttpQueryDataAvailable(self.handles.h_request, &mut available)
+                WinHttpQueryDataAvailable(self.h_request, &mut available)
                     .map_err(|e| friendly_error("查询响应数据大小", e))?;
             }
 
@@ -188,15 +146,14 @@ impl HttpGet {
             if remaining == 0 {
                 return Err(format!("响应数据超过大小上限 ({max_response_bytes} 字节)").into());
             }
-            let chunk_len = (available as usize)
-                .min(HTTP_READ_CHUNK_BYTES)
-                .min(remaining);
+            let cap = remaining.min(HTTP_READ_CHUNK_BYTES);
+            let chunk_len = (available as usize).min(cap);
             let mut read: u32 = 0;
 
             // SAFETY: h_request 有效；buf 前 chunk_len 字节可写（chunk_len <= buf.len()）。
             unsafe {
                 WinHttpReadData(
-                    self.handles.h_request,
+                    self.h_request,
                     buf.as_mut_ptr() as *mut _,
                     chunk_len as u32,
                     &mut read,
@@ -219,20 +176,13 @@ impl HttpGet {
     }
 }
 
-pub(super) fn fetch_url(
-    host: &str,
-    path: &str,
-    max_response_bytes: usize,
-) -> Result<Vec<u8>, String> {
+pub(super) fn fetch_url(host: &str, path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let conn = HttpGet::open(host, path)?;
     let mut response = Vec::new();
-    {
-        let collect = |data: &[u8]| -> Result<(), String> {
-            response.extend_from_slice(data);
-            Ok(())
-        };
-        conn.for_each_chunk(max_response_bytes, collect)?;
-    }
+    conn.for_each_chunk(max_bytes, |data: &[u8]| -> Result<(), String> {
+        response.extend_from_slice(data);
+        Ok(())
+    })?;
 
     Ok(response)
 }
@@ -263,17 +213,17 @@ pub(super) fn fetch_to_file(
     use std::io::Write;
 
     let conn = HttpGet::open(host, path).map_err(FetchFileError::Download)?;
-    {
-        let consume = |data: &[u8]| -> Result<(), FetchFileError> {
+    conn.for_each_chunk(
+        max_response_bytes,
+        |data: &[u8]| -> Result<(), FetchFileError> {
             if !should_continue() {
                 return Err(FetchFileError::Cancelled);
             }
             file.write_all(data)
                 .map_err(|e| FetchFileError::Local(format!("写入安装包文件失败: {e}")))?;
             Ok(())
-        };
-        conn.for_each_chunk(max_response_bytes, consume)?;
-    }
+        },
+    )?;
 
     file.flush()
         .map_err(|e| FetchFileError::Local(format!("写入安装包文件失败: {e}")))

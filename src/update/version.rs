@@ -1,9 +1,5 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Version {
-    major: u32,
-    minor: u32,
-    patch: u32,
-}
+pub(super) struct Version(u32, u32, u32);
 
 pub(super) fn compare_versions(current: &str, latest: &str) -> bool {
     match (parse_version(current), parse_version(latest)) {
@@ -19,46 +15,29 @@ fn parse_version(value: &str) -> Option<Version> {
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-
-    Some(Version {
-        major,
-        minor,
-        patch,
-    })
+    parts
+        .next()
+        .is_none()
+        .then_some(Version(major, minor, patch))
 }
 
-fn is_valid_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-pub(super) struct ParsedMetadata {
-    pub(super) version: String,
-    pub(super) hash_hex: String,
-}
-
-pub(super) fn parse_update_metadata(text: &str) -> Result<ParsedMetadata, String> {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    if lines.len() != 2 {
+/// 解析为 `(version, 大写 SHA-256 hex)`。
+pub(super) fn parse_update_metadata(text: &str) -> Result<(String, String), String> {
+    let mut lines = text.lines().map(str::trim);
+    let (Some(version_line), Some(hash_line), None) = (lines.next(), lines.next(), lines.next())
+    else {
         return Err("版本文件必须恰好包含版本号和 SHA-256 两行".to_string());
-    }
+    };
 
-    let version_line = lines[0];
     if parse_version(version_line).is_none() {
         return Err("版本号格式不正确，必须为 major.minor.patch".to_string());
     }
 
-    let hash_line = lines[1];
-    if !is_valid_sha256_hex(hash_line) {
+    if hash_line.len() != 64 || !hash_line.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("SHA-256 必须是 64 位十六进制字符串".to_string());
     }
 
-    Ok(ParsedMetadata {
-        version: version_line.to_string(),
-        hash_hex: hash_line.to_ascii_uppercase(),
-    })
+    Ok((version_line.to_string(), hash_line.to_ascii_uppercase()))
 }
 
 #[cfg(test)]
@@ -77,22 +56,8 @@ mod tests {
 
     #[test]
     fn test_parse_version_valid() {
-        assert_eq!(
-            parse_version("0.4.2"),
-            Some(Version {
-                major: 0,
-                minor: 4,
-                patch: 2
-            })
-        );
-        assert_eq!(
-            parse_version("1.0.0"),
-            Some(Version {
-                major: 1,
-                minor: 0,
-                patch: 0
-            })
-        );
+        assert_eq!(parse_version("0.4.2"), Some(Version(0, 4, 2)));
+        assert_eq!(parse_version("1.0.0"), Some(Version(1, 0, 0)));
     }
 
     #[test]
@@ -108,10 +73,10 @@ mod tests {
     #[test]
     fn test_parse_update_metadata_valid() {
         let text = "1.2.3\nB94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9\n";
-        let m = parse_update_metadata(text).unwrap();
-        assert_eq!(m.version, "1.2.3");
+        let (version, hash) = parse_update_metadata(text).unwrap();
+        assert_eq!(version, "1.2.3");
         assert_eq!(
-            m.hash_hex,
+            hash,
             "B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9"
         );
     }
@@ -119,8 +84,8 @@ mod tests {
     #[test]
     fn test_parse_update_metadata_lowercases_hash_to_upper() {
         let lower = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
-        let m = parse_update_metadata(&format!("0.1.0\n{lower}")).unwrap();
-        assert_eq!(m.hash_hex, lower.to_ascii_uppercase());
+        let (_, hash) = parse_update_metadata(&format!("0.1.0\n{lower}")).unwrap();
+        assert_eq!(hash, lower.to_ascii_uppercase());
     }
 
     #[test]
@@ -176,7 +141,7 @@ mod tests {
     fn test_parse_update_metadata_trims_whitespace() {
         let text =
             "  1.2.3  \n  B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9  ";
-        let m = parse_update_metadata(text).unwrap();
-        assert_eq!(m.version, "1.2.3");
+        let (version, _) = parse_update_metadata(text).unwrap();
+        assert_eq!(version, "1.2.3");
     }
 }

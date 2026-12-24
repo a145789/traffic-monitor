@@ -15,20 +15,16 @@ impl SuspendReasons {
     pub const fn new() -> Self {
         Self(AtomicU32::new(0))
     }
-
     pub fn is_suspended(&self) -> bool {
         self.0.load(Ordering::Acquire) != 0
     }
-
     pub fn is_set(&self, reason: u32) -> bool {
         self.0.load(Ordering::Acquire) & reason != 0
     }
-
     /// 置位一个暂停原因，返回置位前的位集（供调用方判断是否为首次暂停）。
     pub fn suspend(&self, reason: u32) -> u32 {
         self.0.fetch_or(reason, Ordering::AcqRel)
     }
-
     /// 清除指定原因并返回清除前的位集；已清位时幂等（`previous & reason == 0`）。
     pub fn resume(&self, reason: u32) -> u32 {
         self.0.fetch_and(!reason, Ordering::AcqRel)

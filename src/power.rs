@@ -7,8 +7,6 @@
 //! **存在性真值源**：句柄非空 ⇔ 已注册；缺失由恢复调度周期 `ensure_*` 静默补注册。
 
 use windows::Win32::Foundation::{HANDLE, HWND};
-#[cfg(test)]
-use windows::Win32::System::Power::HPOWERNOTIFY;
 use windows::Win32::System::Power::{
     RegisterPowerSettingNotification, RegisterSuspendResumeNotification,
     UnregisterPowerSettingNotification, UnregisterSuspendResumeNotification,
@@ -18,6 +16,7 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::SystemServices::{GUID_CONSOLE_DISPLAY_STATE, GUID_MONITOR_POWER_ON};
 use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE;
+use windows::core::GUID;
 
 use crate::util::{AtomicHwnd, AtomicPowerNotify, log_event, show_error};
 
@@ -30,31 +29,6 @@ static SUSPEND_NOTIFY_HANDLE: AtomicPowerNotify = AtomicPowerNotify::new();
 /// 已注册 WTS 会话通知的窗口句柄；`None` 表示未注册。写/读：UI 线程（销毁前配对注销）。
 static SESSION_NOTIFY_HWND: AtomicHwnd = AtomicHwnd::new();
 
-#[cfg(test)]
-pub(crate) fn power_notify_handle() -> Option<HPOWERNOTIFY> {
-    POWER_NOTIFY_HANDLE.load()
-}
-
-#[cfg(test)]
-pub(crate) fn display_notify_handle() -> Option<HPOWERNOTIFY> {
-    DISPLAY_NOTIFY_HANDLE.load()
-}
-
-#[cfg(test)]
-pub(crate) fn suspend_notify_handle() -> Option<HPOWERNOTIFY> {
-    SUSPEND_NOTIFY_HANDLE.load()
-}
-
-#[cfg(test)]
-pub(crate) fn session_notify_hwnd() -> Option<HWND> {
-    SESSION_NOTIFY_HWND.load()
-}
-
-#[cfg(test)]
-pub(crate) fn store_session_notify_raw(hwnd: HWND) {
-    SESSION_NOTIFY_HWND.store(hwnd);
-}
-
 fn register_suspend_resume(hwnd: HWND) -> Result<(), String> {
     // SAFETY: hwnd 是当前主窗口句柄；注册只登记「把通知投递到该窗口」，不解引用
     // 调用方内存；返回句柄存入具名原子供配对注销。
@@ -65,50 +39,59 @@ fn register_suspend_resume(hwnd: HWND) -> Result<(), String> {
     }
 }
 
-fn register_monitor_power_on(hwnd: HWND) -> Result<(), String> {
-    // SAFETY: 同 `register_suspend_resume`。
-    unsafe {
-        RegisterPowerSettingNotification(
-            HANDLE(hwnd.0),
-            &GUID_MONITOR_POWER_ON,
-            DEVICE_NOTIFY_WINDOW_HANDLE,
-        )
-        .map(|handle| POWER_NOTIFY_HANDLE.store(handle))
-        .map_err(|e| format!("显示器开关: {e:?}"))
-    }
-}
+type PowerSettingSlot = (&'static AtomicPowerNotify, &'static GUID, &'static str);
 
-fn register_console_display_state(hwnd: HWND) -> Result<(), String> {
-    // DEVICE_NOTIFY_WINDOW_HANDLE = 0；误用 SERVICE_HANDLE(1) 会把 HWND 当服务句柄，
-    // 返回 ERROR_SERVICE_NOT_IN_EXE (0x8007043B)。SAFETY: 同 `register_suspend_resume`。
-    unsafe {
-        RegisterPowerSettingNotification(
-            HANDLE(hwnd.0),
-            &GUID_CONSOLE_DISPLAY_STATE,
-            DEVICE_NOTIFY_WINDOW_HANDLE,
-        )
-        .map(|handle| DISPLAY_NOTIFY_HANDLE.store(handle))
-        .map_err(|e| format!("显示状态: {e:?}"))
-    }
+/// 两种 GUID 电源设置订阅（槽、GUID、日志名）：语义互不可替代，不可合并为一次注册。
+const POWER_SETTINGS: [PowerSettingSlot; 2] = [
+    (&POWER_NOTIFY_HANDLE, &GUID_MONITOR_POWER_ON, "显示器开关"),
+    (
+        &DISPLAY_NOTIFY_HANDLE,
+        &GUID_CONSOLE_DISPLAY_STATE,
+        "显示状态",
+    ),
+];
+
+fn register_power_setting(
+    hwnd: HWND,
+    guid: &GUID,
+    slot: &AtomicPowerNotify,
+) -> windows::core::Result<()> {
+    // SAFETY: hwnd 是当前主窗口句柄，注册只登记通知投递目标；成功句柄存入 slot 供配对注销。
+    // DEVICE_NOTIFY_WINDOW_HANDLE = 0；误用 SERVICE_HANDLE(1) 会把 HWND 当服务句柄并失败。
+    unsafe { RegisterPowerSettingNotification(HANDLE(hwnd.0), guid, DEVICE_NOTIFY_WINDOW_HANDLE) }
+        .map(|handle| slot.store(handle))
 }
 
 /// 启动/重建时注册全部电源与显示器订阅；失败合并为单条提示（周期重试改用 [`ensure_power_notifications`]）。
 pub(crate) fn register_power_notifications(hwnd: HWND) {
-    let failures: Vec<String> = [
-        register_suspend_resume(hwnd),
-        register_monitor_power_on(hwnd),
-        register_console_display_state(hwnd),
-    ]
-    .into_iter()
-    .filter_map(Result::err)
-    .collect();
-
+    let mut failures = Vec::new();
+    if let Err(e) = register_suspend_resume(hwnd) {
+        failures.push(e);
+    }
+    for (slot, guid, label) in POWER_SETTINGS {
+        if let Err(e) = register_power_setting(hwnd, guid, slot) {
+            failures.push(format!("{label}: {e:?}"));
+        }
+    }
     if !failures.is_empty() {
         show_error(&format!(
             "注册电源/显示器通知失败（{} 项，失败项对应的省电触发将不生效）: {}",
             failures.len(),
             failures.join("; ")
         ));
+    }
+}
+
+/// 取走并注销两个 GUID 电源设置订阅；不触碰休眠/唤醒订阅。
+fn unregister_power_setting_slots() {
+    for (slot, _, _) in POWER_SETTINGS {
+        if let Some(handle) = slot.take() {
+            // SAFETY: handle 由 RegisterPowerSettingNotification 成功返回且只取走一次；
+            // 两个槽各有独立句柄，不会重复注销。
+            unsafe {
+                let _ = UnregisterPowerSettingNotification(handle);
+            }
+        }
     }
 }
 
@@ -120,18 +103,7 @@ pub(crate) fn unregister_power_notifications() {
             let _ = UnregisterSuspendResumeNotification(handle);
         }
     }
-    if let Some(handle) = POWER_NOTIFY_HANDLE.take() {
-        // SAFETY: handle 由 RegisterPowerSettingNotification 成功返回且只取走一次。
-        unsafe {
-            let _ = UnregisterPowerSettingNotification(handle);
-        }
-    }
-    if let Some(handle) = DISPLAY_NOTIFY_HANDLE.take() {
-        // SAFETY: 同上，两个订阅点各有独立句柄，不会重复注销。
-        unsafe {
-            let _ = UnregisterPowerSettingNotification(handle);
-        }
-    }
+    unregister_power_setting_slots();
 }
 
 pub(crate) fn ensure_power_notifications(hwnd: HWND) {
@@ -140,29 +112,18 @@ pub(crate) fn ensure_power_notifications(hwnd: HWND) {
     {
         log_event!("补注册休眠/唤醒订阅失败: {e}");
     }
-    if POWER_NOTIFY_HANDLE.load().is_none()
-        && let Err(e) = register_monitor_power_on(hwnd)
-    {
-        log_event!("补注册显示器开关订阅失败: {e}");
-    }
-    if DISPLAY_NOTIFY_HANDLE.load().is_none()
-        && let Err(e) = register_console_display_state(hwnd)
-    {
-        log_event!("补注册显示状态订阅失败: {e}");
+    for (slot, guid, label) in POWER_SETTINGS {
+        if slot.load().is_none()
+            && let Err(e) = register_power_setting(hwnd, guid, slot)
+        {
+            log_event!("补注册{label}订阅失败: {e:?}");
+        }
     }
 }
 
 /// TTL 清掉 `SUSPEND_REASON_MONITOR` 后先注销再通过 [`ensure_power_notifications`] 重武装。
 pub(crate) fn rearm_display_notify(hwnd: HWND) {
-    for handle in [POWER_NOTIFY_HANDLE.take(), DISPLAY_NOTIFY_HANDLE.take()]
-        .into_iter()
-        .flatten()
-    {
-        // SAFETY: 两个句柄各来自一次成功注册且只取走一次。
-        unsafe {
-            let _ = UnregisterPowerSettingNotification(handle);
-        }
-    }
+    unregister_power_setting_slots();
     ensure_power_notifications(hwnd);
 }
 
@@ -186,13 +147,11 @@ pub(crate) fn ensure_session_notification(hwnd: HWND) -> bool {
     if SESSION_NOTIFY_HWND.load().is_some() {
         return true;
     }
-    match wts_register_session_notification(hwnd) {
-        Ok(()) => true,
-        Err(e) => {
-            log_event!("补注册会话通知失败: {e:?}");
-            false
-        }
+    if let Err(e) = wts_register_session_notification(hwnd) {
+        log_event!("补注册会话通知失败: {e:?}");
+        return false;
     }
+    true
 }
 
 /// 配对注销 WTS 会话通知并清零状态；须在 `DestroyWindow` 前由 UI 线程调用。
@@ -203,5 +162,46 @@ pub(crate) fn unregister_session_notification() {
         unsafe {
             let _ = WTSUnRegisterSessionNotification(registered);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use tests::{
+    display_notify_handle, power_notify_handle, session_notify_hwnd, store_session_notify_raw,
+    suspend_notify_handle,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Power::HPOWERNOTIFY;
+
+    #[test]
+    fn power_setting_table_keeps_two_independent_guids() {
+        let [(slot_a, guid_a, label_a), (slot_b, guid_b, label_b)] = POWER_SETTINGS;
+        assert!(guid_a != guid_b);
+        assert!(!std::ptr::eq(slot_a, slot_b));
+        assert_ne!(label_a, label_b);
+    }
+
+    // 跨模块测试观测口（仅测试构建存在）。
+    pub(crate) fn power_notify_handle() -> Option<HPOWERNOTIFY> {
+        POWER_NOTIFY_HANDLE.load()
+    }
+
+    pub(crate) fn display_notify_handle() -> Option<HPOWERNOTIFY> {
+        DISPLAY_NOTIFY_HANDLE.load()
+    }
+
+    pub(crate) fn suspend_notify_handle() -> Option<HPOWERNOTIFY> {
+        SUSPEND_NOTIFY_HANDLE.load()
+    }
+
+    pub(crate) fn session_notify_hwnd() -> Option<HWND> {
+        SESSION_NOTIFY_HWND.load()
+    }
+
+    pub(crate) fn store_session_notify_raw(hwnd: HWND) {
+        SESSION_NOTIFY_HWND.store(hwnd);
     }
 }

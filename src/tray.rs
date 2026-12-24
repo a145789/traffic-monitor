@@ -33,10 +33,10 @@ thread_local! {
 
 /// 创建托盘图标；失败返回 false 并确保 `TRAY_DATA` 为空（防止移除/补建误判）。
 pub fn create_tray_icon(hwnd: HWND) -> bool {
+    // 失败早退须保持「false ⇔ TRAY_DATA 为空」；先清槽，成功才写回。
+    TRAY_DATA.with(|t| *t.borrow_mut() = None);
     let Ok(hinstance) = module_instance() else {
         diag!("创建托盘图标失败: 无法获取模块实例");
-        // 失败早退须置空，保证返回 false ⇔ TRAY_DATA 为空。
-        TRAY_DATA.with(|t| *t.borrow_mut() = None);
         return false;
     };
 
@@ -67,7 +67,6 @@ pub fn create_tray_icon(hwnd: HWND) -> bool {
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
     if !added {
         diag!("创建托盘图标失败: Shell_NotifyIconW(NIM_ADD) 未成功");
-        TRAY_DATA.with(|t| *t.borrow_mut() = None);
         return false;
     }
 
@@ -85,15 +84,13 @@ pub fn create_tray_icon(hwnd: HWND) -> bool {
 
 pub fn remove_tray_icon() {
     TRAY_DATA.with(|t| {
-        let mut slot = t.borrow_mut();
-        if let Some(nid) = slot.as_ref() {
-            // SAFETY: nid 来自 create_tray_icon，生命周期由 TRAY_DATA 管理。
+        if let Some(nid) = t.borrow_mut().take() {
+            // SAFETY: nid 是 create_tray_icon 成功 NIM_ADD 后存入的唯一记录；
+            // take 保证同一图标只删除一次，随后槽保持为空。
             unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, nid);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
         }
-        // 删除后置空：`TRAY_DATA` 非空 ⟺ 图标存在，不再靠「重复 NIM_DELETE 无害」兜底。
-        *slot = None;
     });
 }
 
@@ -105,65 +102,46 @@ pub fn ensure_tray_icon(hwnd: HWND) -> bool {
     create_tray_icon(hwnd)
 }
 
-#[cfg(test)]
-pub(crate) fn tray_owner() -> Option<HWND> {
-    TRAY_DATA.with(|t| t.borrow().as_ref().map(|nid| nid.hWnd))
-}
-
 fn build_menu(hmenu: HMENU) {
     let update_in_progress = UPDATE_IN_PROGRESS.load(Ordering::Relaxed);
-    let mut pos = 0;
+    let check_state = |enabled: bool| {
+        if enabled {
+            MFS_CHECKED.0
+        } else {
+            MFS_UNCHECKED.0
+        }
+    };
+    let manual = if update_in_progress {
+        ("检查更新中...", MFS_DISABLED.0)
+    } else {
+        ("检查更新...", MFS_UNCHECKED.0)
+    };
+    let items: [(u32, &str, u32); 4] = [
+        (
+            MENU_ID_AUTOSTART,
+            "开机自启",
+            check_state(is_autostart_enabled()),
+        ),
+        (
+            MENU_ID_AUTO_UPDATE_TOGGLE,
+            "自动检查更新",
+            check_state(ENABLE_AUTO_UPDATE.load(Ordering::Relaxed)),
+        ),
+        (MENU_ID_CHECK_UPDATE_MANUAL, manual.0, manual.1),
+        (MENU_ID_EXIT, "退出", MFS_UNCHECKED.0),
+    ];
+
     insert_string_item(
         hmenu,
-        pos,
+        0,
         0,
         &to_wide(&format!("{APP_TITLE} v{VERSION}")),
         MFS_DISABLED.0,
     );
-    pos += 1;
-    insert_separator(hmenu, pos);
-    pos += 1;
-    insert_string_item(
-        hmenu,
-        pos,
-        MENU_ID_AUTOSTART,
-        &to_wide("开机自启"),
-        if is_autostart_enabled() {
-            MFS_CHECKED.0
-        } else {
-            MFS_UNCHECKED.0
-        },
-    );
-    pos += 1;
-    insert_string_item(
-        hmenu,
-        pos,
-        MENU_ID_AUTO_UPDATE_TOGGLE,
-        &to_wide("自动检查更新"),
-        if ENABLE_AUTO_UPDATE.load(Ordering::Relaxed) {
-            MFS_CHECKED.0
-        } else {
-            MFS_UNCHECKED.0
-        },
-    );
-    pos += 1;
-    insert_string_item(
-        hmenu,
-        pos,
-        MENU_ID_CHECK_UPDATE_MANUAL,
-        &to_wide(if update_in_progress {
-            "检查更新中..."
-        } else {
-            "检查更新..."
-        }),
-        if update_in_progress {
-            MFS_DISABLED.0
-        } else {
-            MFS_UNCHECKED.0
-        },
-    );
-    pos += 1;
-    insert_string_item(hmenu, pos, MENU_ID_EXIT, &to_wide("退出"), MFS_UNCHECKED.0);
+    insert_separator(hmenu, 1);
+    for (offset, (id, text, state)) in items.iter().enumerate() {
+        insert_string_item(hmenu, 2 + offset as u32, *id, &to_wide(text), *state);
+    }
 }
 
 /// 插入字符串菜单项；`text` 须以 NUL 结尾（`to_wide` 产出即可）。
@@ -266,11 +244,13 @@ fn toggle_autostart() {
 }
 
 fn toggle_auto_update() {
-    let current = ENABLE_AUTO_UPDATE.load(Ordering::Relaxed);
-    let new_state = !current;
+    let new_state = !ENABLE_AUTO_UPDATE.load(Ordering::Relaxed);
     ENABLE_AUTO_UPDATE.store(new_state, Ordering::Relaxed);
     crate::update::save_auto_update_enabled(new_state);
 }
+
+#[cfg(test)]
+pub(crate) use tests::tray_owner;
 
 #[cfg(test)]
 mod tests {
@@ -375,5 +355,10 @@ mod tests {
         unsafe {
             let _ = DestroyMenu(hmenu);
         }
+    }
+
+    // 跨模块测试观测口（仅测试构建存在）。
+    pub(crate) fn tray_owner() -> Option<HWND> {
+        super::TRAY_DATA.with(|t| t.borrow().as_ref().map(|nid| nid.hWnd))
     }
 }

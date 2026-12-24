@@ -30,6 +30,7 @@ pub(super) enum UpdateAction {
     Busy,
 }
 
+#[derive(Default)]
 pub(super) struct SubprocessOutcome {
     pub(super) is_error: bool,
     /// 子进程报告 `BUSY`（本次没跑，另一处更新子进程在跑）。与 `is_error` 相互独立：
@@ -47,36 +48,27 @@ pub(super) struct SubprocessOutcome {
 pub(super) fn run_check_subprocess(is_manual: bool) -> SubprocessOutcome {
     let failed = || SubprocessOutcome {
         is_error: true,
-        busy: false,
-        exit_signalled: false,
-        exit_forwarded: false,
+        ..Default::default()
     };
-    let exe = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(_) => {
-            log_event!("更新检查中止: 无法获取自身路径");
-            return failed();
-        }
+    let Ok(exe) = std::env::current_exe() else {
+        log_event!("更新检查中止: 无法获取自身路径");
+        return failed();
     };
 
     let mut command = std::process::Command::new(exe);
-    command.arg("--check-update");
-    if is_manual {
-        command.arg("--manual");
-    }
+    command
+        .arg("--check-update")
+        .args(is_manual.then_some("--manual"));
     bind_parent_identity(&mut command);
 
-    let mut child = match command
+    let Ok(mut child) = command
         .creation_flags(CREATE_NO_WINDOW.0)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => {
-            log_event!("更新子进程启动失败");
-            return failed();
-        }
+    else {
+        log_event!("更新子进程启动失败");
+        return failed();
     };
 
     let mut outcome = match child.stdout.take() {
@@ -87,13 +79,10 @@ pub(super) fn run_check_subprocess(is_manual: bool) -> SubprocessOutcome {
         None => failed(),
     };
 
-    let exit_status = match child.wait() {
-        Ok(status) => status,
-        Err(_) => {
-            log_event!("等待更新子进程退出失败");
-            outcome.is_error = true;
-            return outcome;
-        }
+    let Ok(exit_status) = child.wait() else {
+        log_event!("等待更新子进程退出失败");
+        outcome.is_error = true;
+        return outcome;
     };
 
     if outcome.exit_signalled && !outcome.exit_forwarded {
@@ -133,23 +122,19 @@ fn scan_subprocess_protocol(
     let mut line = String::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if let Some(action) = parse_update_action(line.as_bytes()) {
-                    saw_valid_action = true;
-                    if action == UpdateAction::Busy {
-                        busy = true;
-                    }
-                    if action == UpdateAction::ExitMain && !exit_signalled {
-                        exit_signalled = true;
-                        exit_forwarded = on_exit_main();
-                    }
-                }
-            }
-            Err(_) => {
-                read_failed = true;
-                break;
+        if reader.read_line(&mut line).is_err() {
+            read_failed = true;
+            break;
+        }
+        if line.is_empty() {
+            break;
+        }
+        if let Some(action) = parse_update_action(line.as_bytes()) {
+            saw_valid_action = true;
+            busy |= action == UpdateAction::Busy;
+            if action == UpdateAction::ExitMain && !exit_signalled {
+                exit_signalled = true;
+                exit_forwarded = on_exit_main();
             }
         }
     }
@@ -210,12 +195,8 @@ fn process_creation_time(process: HANDLE) -> Option<u64> {
     Some(filetime_to_u64(creation))
 }
 
-/// 父进程存活探针（PID + 创建时刻 `FILETIME`）；唯一构造入口为 [`ParentProbe::bind`]。
-pub(super) struct ParentProbe {
-    state: ParentState,
-}
-
-enum ParentState {
+/// 父进程存活探针（PID + 创建时刻 `FILETIME`）；唯一绑定入口为 [`ParentProbe::bind`]。
+pub(super) enum ParentProbe {
     /// 无父可查（参数缺失，或探测降级）：存活检查恒为真，绝不误杀手工调用。
     Unbound,
     /// 已复核创建时刻并持有父进程句柄；存活与否由句柄的等待结果决定。
@@ -227,9 +208,7 @@ enum ParentState {
 impl ParentProbe {
     pub(super) fn bind(pid: Option<u32>, start: Option<u64>) -> Self {
         let (Some(pid), Some(start)) = (pid, start) else {
-            return Self {
-                state: ParentState::Unbound,
-            };
+            return Self::Unbound;
         };
 
         // SYNCHRONIZE 是通用对象同步权限，与 `PROCESS_QUERY_LIMITED_INFORMATION` 同为最小权限组合：
@@ -238,41 +217,31 @@ impl ParentProbe {
         let access = PROCESS_ACCESS_RIGHTS(SYNCHRONIZATION_SYNCHRONIZE.0)
             | PROCESS_QUERY_LIMITED_INFORMATION;
         // SAFETY: pid 来自父进程命令行；OpenProcess 只按号段查询，失败返回 Err 且不产生句柄。
-        let opened = unsafe { OpenProcess(access, false, pid) };
-        let handle = match opened {
+        let handle = match unsafe { OpenProcess(access, false, pid) } {
             Ok(handle) => handle,
             Err(e) => {
-                return Self {
-                    state: if win32_code_from_hresult(e.code().0 as u32)
-                        == Some(ERROR_INVALID_PARAMETER.0)
-                    {
-                        // 号段不存在：父进程已消失。
-                        ParentState::Gone
-                    } else {
-                        // 无权限等原因无法判定：保守按「仍在」处理。判错方向的代价不对称——
-                        // 误判「已消失」会让一次用户/系统已发起的更新被静默放弃。
-                        log_event!(
-                            "父身份探测失败 (0x{:08X})，本次不做父进程存活检查",
-                            win32_error_code(&e)
-                        );
-                        ParentState::Unbound
-                    },
-                };
+                if win32_code_from_hresult(e.code().0 as u32) == Some(ERROR_INVALID_PARAMETER.0) {
+                    // 号段不存在：父进程已消失。
+                    return Self::Gone;
+                }
+                // 无权限等原因无法判定：保守按「仍在」处理。判错方向的代价不对称——
+                // 误判「已消失」会让一次用户/系统已发起的更新被静默放弃。
+                log_event!(
+                    "父身份探测失败 (0x{:08X})，本次不做父进程存活检查",
+                    win32_error_code(&e)
+                );
+                return Self::Unbound;
             }
         };
 
         match process_creation_time(handle) {
-            Some(actual) if actual == start => Self {
-                state: ParentState::Bound(handle),
-            },
+            Some(actual) if actual == start => Self::Bound(handle),
             Some(_) => {
                 // SAFETY: handle 由刚才成功的 OpenProcess 返回，此处是它唯一持有者，仅关闭一次。
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
-                Self {
-                    state: ParentState::Gone,
-                }
+                Self::Gone
             }
             None => {
                 // 读不出创建时刻就无法复核身份：按「无父可查」降级（恒视为仍在），与上面 OpenProcess
@@ -283,41 +252,30 @@ impl ParentProbe {
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
-                Self {
-                    state: ParentState::Unbound,
-                }
+                Self::Unbound
             }
         }
     }
 
     /// 仅 `WAIT_OBJECT_0` 判为消失；其余情况保守视为仍在。
     pub(super) fn is_alive(&self) -> bool {
-        match &self.state {
-            ParentState::Unbound => true,
-            ParentState::Gone => false,
+        match self {
+            Self::Unbound => true,
+            Self::Gone => false,
             // SAFETY: 句柄由 OpenProcess 成功返回且尚未关闭；0 毫秒超时只做一次状态查询，不阻塞。
-            ParentState::Bound(handle) => unsafe {
-                WaitForSingleObject(*handle, 0) != WAIT_OBJECT_0
-            },
+            Self::Bound(handle) => unsafe { WaitForSingleObject(*handle, 0) != WAIT_OBJECT_0 },
         }
     }
 
-    /// 是否持有已复核身份的父进程句柄（[`Self::bind`] 进入 `Bound` 态）。
-    ///
-    /// 安装交接副本用它区分「等得到协调者」与「无身份可等」：后者没有可等待的对象，日志必须
-    /// 如实说「跳过等待」而不是「已退出」。
-    pub(super) fn is_bound(&self) -> bool {
-        matches!(self.state, ParentState::Bound(_))
-    }
-
-    /// 阻塞等待父进程退出（交接副本专用）；`Unbound`/`Gone` 立即返回 true，超时返回 false。
-    pub(super) fn wait_for_exit(&self, timeout_ms: u32) -> bool {
-        match &self.state {
-            ParentState::Unbound | ParentState::Gone => true,
+    /// 阻塞等待父进程退出（交接副本专用）。`None` 表示无等待对象（`Unbound`/`Gone`，不可说成
+    /// 「已退出」）；`Some(true)` 已退出，`Some(false)` 超时。
+    pub(super) fn wait_for_exit(&self, timeout_ms: u32) -> Option<bool> {
+        match self {
+            Self::Unbound | Self::Gone => None,
             // SAFETY: 句柄由 OpenProcess 成功返回且尚未关闭；带超时等待只读进程
             // 状态，不消费句柄（Drop 统一关闭）。
-            ParentState::Bound(handle) => unsafe {
-                WaitForSingleObject(*handle, timeout_ms) == WAIT_OBJECT_0
+            Self::Bound(handle) => unsafe {
+                Some(WaitForSingleObject(*handle, timeout_ms) == WAIT_OBJECT_0)
             },
         }
     }
@@ -325,8 +283,8 @@ impl ParentProbe {
 
 impl Drop for ParentProbe {
     fn drop(&mut self) {
-        if let ParentState::Bound(handle) = &self.state {
-            // SAFETY: 句柄来自成功的 OpenProcess，且本类型是它唯一持有者。
+        if let Self::Bound(handle) = self {
+            // SAFETY: 句柄来自成功的 OpenProcess，且本类型是它唯一持有者，仅关闭一次。
             unsafe {
                 let _ = CloseHandle(*handle);
             }
@@ -336,18 +294,11 @@ impl Drop for ParentProbe {
 
 /// R1/R2 判定上下文：`user_confirmed` 一经置位不清零，父存活状态每次现查不缓存。
 pub(super) struct UpdateContext {
-    probe: ParentProbe,
-    user_confirmed: bool,
+    pub(super) probe: ParentProbe,
+    pub(super) user_confirmed: bool,
 }
 
 impl UpdateContext {
-    pub(super) fn new(pid: Option<u32>, start: Option<u64>) -> Self {
-        Self {
-            probe: ParentProbe::bind(pid, start),
-            user_confirmed: false,
-        }
-    }
-
     /// R1：父已消失、且用户尚未确认安装 ⇒ 本次更新必须静默放弃
     /// （不下载、不弹框、不启动安装器、不输出协议行）。
     ///
@@ -356,16 +307,6 @@ impl UpdateContext {
     /// 明确意图（R2），不再依赖父进程还在。
     pub(super) fn abandoned(&self) -> bool {
         !self.user_confirmed && !self.probe.is_alive()
-    }
-
-    /// R2 分界：记录用户已在模态框里点「是」。
-    pub(super) fn mark_user_confirmed(&mut self) {
-        self.user_confirmed = true;
-    }
-
-    /// 父进程当前是否仍在（R2 中 `EXIT_MAIN` 写失败的处置依据）。
-    pub(super) fn parent_alive(&self) -> bool {
-        self.probe.is_alive()
     }
 }
 
@@ -515,10 +456,8 @@ mod tests {
         // 唯一触碰全局 UPDATE_IN_PROGRESS 的用例（避免并行测试互相覆盖）。
         UPDATE_IN_PROGRESS.store(true, Ordering::Release);
         let outcome = SubprocessOutcome {
-            is_error: false,
-            busy: false,
             exit_signalled: true,
-            exit_forwarded: false,
+            ..Default::default()
         };
         reset_update_progress_after_check(&outcome);
         assert!(!UPDATE_IN_PROGRESS.load(Ordering::Acquire));
@@ -536,7 +475,7 @@ mod tests {
         let (pid, start) = own_identity();
         let probe = ParentProbe::bind(Some(pid), Some(start));
         assert!(
-            matches!(probe.state, ParentState::Bound(_)),
+            matches!(&probe, ParentProbe::Bound(_)),
             "身份完整且创建时刻相符时必须持有句柄"
         );
         assert!(probe.is_alive(), "绑定自身身份的探针必须报告存活");
@@ -559,17 +498,21 @@ mod tests {
 
     #[test]
     fn test_update_context_r1_r2_boundary() {
-        let mut ctx = UpdateContext::new(None, None);
+        let context = |pid, start| UpdateContext {
+            probe: ParentProbe::bind(pid, start),
+            user_confirmed: false,
+        };
+        let mut ctx = context(None, None);
         assert!(!ctx.abandoned(), "无父可查不得判为放弃");
 
         let (pid, start) = own_identity();
-        let mut gone = UpdateContext::new(Some(pid), Some(start ^ 0xFFFF));
+        let mut gone = context(Some(pid), Some(start ^ 0xFFFF));
         assert!(gone.abandoned(), "父已消失且未确认时应放弃");
 
-        gone.mark_user_confirmed();
+        gone.user_confirmed = true;
         assert!(!gone.abandoned(), "用户已确认后不得因父进程消失而放弃");
 
-        ctx.mark_user_confirmed();
+        ctx.user_confirmed = true;
         assert!(!ctx.abandoned());
     }
 

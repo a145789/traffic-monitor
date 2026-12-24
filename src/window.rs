@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{COLORREF, GetLastError, HWND, RECT, SetLastError, WIN32_ERROR};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetParent,
@@ -29,24 +30,28 @@ static WATCHDOG_HWND: AtomicHwnd = AtomicHwnd::new();
 /// 读：`reembed_if_lost`/`update_taskbar_position`/`resize_embedded_window`/冒烟测试。
 static EMBEDDED: AtomicBool = AtomicBool::new(false);
 
-/// 只读观测 `EMBEDDED`（冒烟测试用）。
-#[cfg(test)]
-pub(crate) fn is_embedded() -> bool {
-    EMBEDDED.load(Ordering::Acquire)
-}
-
 thread_local! {
     /// 上次成功提交的完整目标矩形（含宽高）；`invalidate_last_rect` 主动失效。
     /// 写：`update_taskbar_position`（仅 `SetWindowPos` 成功且未锁尺寸时）/ `invalidate_last_rect`（UI 线程）。
     static LAST_RECT: std::cell::Cell<Option<(i32, i32, i32, i32)>> = const { std::cell::Cell::new(None) };
 
-    /// 上次周期重嵌入失败原因（同因去重，避免 2s 定时器刷日志）；写/读：`report/clear_reembed_failure`（UI 线程）。
+    /// 上次周期重嵌入失败原因（同因去重，避免 2s 定时器刷日志）；
+    /// 写/读：`util::report_failure_once` / `util::clear_failure`（UI 线程）。
     static LAST_REEMBED_FAILURE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
 pub fn invalidate_last_rect() {
     LAST_RECT.with(|c| c.set(None));
+}
+
+/// 请求主窗口整幅重绘（只标记脏区，不等待绘制）。
+pub(crate) fn invalidate_window(hwnd: HWND) {
+    // SAFETY: hwnd 是本线程有效的主窗口句柄；InvalidateRect 只把该窗口标记为待重绘，
+    // 不转移所有权，也不要求调用方内存在返回后继续存活。
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 fn register_class(class_name: &str, proc: WNDPROC, err: &str) -> Result<(), String> {
@@ -69,30 +74,29 @@ fn register_class(class_name: &str, proc: WNDPROC, err: &str) -> Result<(), Stri
     Ok(())
 }
 
-struct WindowSpec<'a> {
-    class_name: &'a str,
-    title: &'a [u16],
+/// 创建窗口；`title` 须含尾 NUL，`class_name` 由本函数转宽字符。
+fn create_window(
+    class_name: &str,
+    title: &[u16],
     width: i32,
     height: i32,
     style: WINDOW_STYLE,
     ex_style: WINDOW_EX_STYLE,
-}
-
-fn create_window(spec: &WindowSpec) -> Result<HWND, String> {
-    let class_wide = to_wide(spec.class_name);
+) -> Result<HWND, String> {
+    let class_wide = to_wide(class_name);
     let hinstance = module_instance()?;
 
-    // SAFETY: 宽字符串缓冲区在 CreateWindowExW 返回前存活；title 含尾 NUL。
+    // SAFETY: class_wide 与 title 均含尾 NUL，且在 CreateWindowExW 返回前存活。
     let hwnd = unsafe {
         CreateWindowExW(
-            spec.ex_style,
+            ex_style,
             PCWSTR(class_wide.as_ptr()),
-            PCWSTR(spec.title.as_ptr()),
-            spec.style,
+            PCWSTR(title.as_ptr()),
+            style,
             0,
             0,
-            spec.width,
-            spec.height,
+            width,
+            height,
             None,
             None,
             Some(hinstance),
@@ -100,7 +104,7 @@ fn create_window(spec: &WindowSpec) -> Result<HWND, String> {
         )
     };
 
-    hwnd.map_err(|e| format!("创建{}窗口失败: {e:?}", spec.class_name))
+    hwnd.map_err(|e| format!("创建{class_name}窗口失败: {e:?}"))
 }
 
 pub fn register_window_class() -> Result<(), String> {
@@ -109,14 +113,14 @@ pub fn register_window_class() -> Result<(), String> {
 
 pub fn create_main_window() -> Result<HWND, String> {
     let window_name = to_wide(APP_TITLE);
-    let hwnd = create_window(&WindowSpec {
-        class_name: WINDOW_CLASS,
-        title: &window_name,
-        width: DISPLAY_WIDTH,
-        height: DISPLAY_HEIGHT,
-        style: WS_POPUP | WS_VISIBLE,
-        ex_style: WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-    })?;
+    let hwnd = create_window(
+        WINDOW_CLASS,
+        &window_name,
+        DISPLAY_WIDTH,
+        DISPLAY_HEIGHT,
+        WS_POPUP | WS_VISIBLE,
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+    )?;
     // 新窗口尚未嵌入；清位让随后嵌入失败时由 reembed_if_lost 继续兜底。
     EMBEDDED.store(false, Ordering::Release);
     Ok(hwnd)
@@ -132,15 +136,14 @@ pub fn register_watchdog_class() -> Result<(), String> {
 
 /// 隐藏顶层看门狗窗口：永不嵌入、无 GDI 资源，负责接收 `TaskbarCreated` 与跨重建消息。
 pub fn create_watchdog_window() -> Result<HWND, String> {
-    const EMPTY_TITLE: [u16; 1] = [0];
-    let hwnd = create_window(&WindowSpec {
-        class_name: WATCHDOG_CLASS,
-        title: &EMPTY_TITLE,
-        width: 0,
-        height: 0,
-        style: WS_OVERLAPPED,
-        ex_style: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-    })?;
+    let hwnd = create_window(
+        WATCHDOG_CLASS,
+        &[0],
+        0,
+        0,
+        WS_OVERLAPPED,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+    )?;
     WATCHDOG_HWND.store(hwnd);
     Ok(hwnd)
 }
@@ -155,17 +158,16 @@ pub fn watchdog_hwnd() -> Option<HWND> {
 
 pub fn get_taskbar_hwnd() -> Option<HWND> {
     if let Some(hwnd) = TASKBAR_HWND.load() {
+        // SAFETY: IsWindow 是纯查询，对任意句柄值安全返回布尔。
         if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
             return Some(hwnd);
         }
         TASKBAR_HWND.clear();
     }
     // SAFETY: 静态类名 "Shell_TrayWnd"；FindWindowW 仅查询句柄。
-    let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), w!("")).ok() };
-    if let Some(h) = hwnd {
-        TASKBAR_HWND.store(h);
-    }
-    hwnd
+    let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), w!("")).ok()? };
+    TASKBAR_HWND.store(hwnd);
+    Some(hwnd)
 }
 
 pub fn invalidate_taskbar_cache() {
@@ -188,13 +190,10 @@ pub fn effective_dpi(hwnd: HWND) -> u32 {
 }
 
 fn pick_effective_dpi(taskbar_dpi: u32, window_dpi: u32) -> u32 {
-    if taskbar_dpi != 0 {
-        taskbar_dpi
-    } else if window_dpi != 0 {
-        window_dpi
-    } else {
-        96
-    }
+    [taskbar_dpi, window_dpi]
+        .into_iter()
+        .find(|&dpi| dpi != 0)
+        .unwrap_or(96)
 }
 
 /// 计算组件相对任务栏客户区的 `(x, y, w, h)`；竖排任务栏返回 `None` 走失败重试路径。
@@ -333,43 +332,27 @@ pub fn resize_embedded_window(hwnd: HWND, width: i32, height: i32) {
 
 /// 嵌入自愈守卫（2s 全屏检测 tick 调用）：静默重试至成功；返回 true 表示本轮刚重嵌入需重绘。
 pub fn reembed_if_lost(hwnd: HWND) -> bool {
-    if EMBEDDED.load(Ordering::Acquire) && parent_is_current_taskbar(hwnd) {
+    // SAFETY: GetParent 只查询父子关系，跨进程子窗口同样有效；任务栏暂不存在时维持现状。
+    if EMBEDDED.load(Ordering::Acquire)
+        && get_taskbar_hwnd().is_none_or(|taskbar| unsafe { GetParent(hwnd).ok() == Some(taskbar) })
+    {
         // 已嵌入即清零失败原因，避免恢复后再次失败漏记日志。
-        clear_reembed_failure();
+        clear_failure(&LAST_REEMBED_FAILURE);
         return false;
     }
     match embed_in_taskbar(hwnd) {
         Ok(()) => {
-            clear_reembed_failure();
+            clear_failure(&LAST_REEMBED_FAILURE);
             true
         }
         Err(e) => {
             // diag! 在 release 空展开，log_event! 才是现场证据通道，两者都保留。
             diag!("周期重嵌入任务栏失败: {e}");
-            report_reembed_failure(&e);
+            if report_failure_once(&LAST_REEMBED_FAILURE, &e) {
+                log_event!("周期重嵌入任务栏失败: {e}");
+            }
             false
         }
-    }
-}
-
-fn report_reembed_failure(reason: &str) {
-    if report_failure_once(&LAST_REEMBED_FAILURE, reason) {
-        log_event!("周期重嵌入任务栏失败: {reason}");
-    }
-}
-
-fn clear_reembed_failure() {
-    clear_failure(&LAST_REEMBED_FAILURE);
-}
-
-/// 窗口父级是否仍是当前任务栏。explorer 崩溃（非干净退出）时任务栏句柄失效而子
-/// 窗口幸存，此时仅凭 `EMBEDDED` 会误判为已嵌入。
-fn parent_is_current_taskbar(hwnd: HWND) -> bool {
-    match get_taskbar_hwnd() {
-        // SAFETY: GetParent 只查询父子关系，跨进程子窗口同样有效；父窗口无效时返回 Err。
-        Some(h_taskbar) => unsafe { GetParent(hwnd).ok() == Some(h_taskbar) },
-        // 任务栏暂不存在（Explorer 重启竞态）：维持现状，等 TaskbarCreated 重建。
-        None => true,
     }
 }
 
@@ -416,12 +399,16 @@ pub fn update_taskbar_position(hwnd: HWND) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) use tests::is_embedded;
+
+#[cfg(test)]
 mod tests {
 
     use super::{
-        LAST_RECT, LAST_REEMBED_FAILURE, clear_reembed_failure, invalidate_last_rect,
-        is_horizontal_taskbar, pick_effective_dpi, position_flags, report_reembed_failure,
+        LAST_RECT, LAST_REEMBED_FAILURE, invalidate_last_rect, is_horizontal_taskbar,
+        pick_effective_dpi, position_flags,
     };
+    use crate::util::{clear_failure, report_failure_once};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{SWP_NOSIZE, SWP_NOZORDER};
 
@@ -468,13 +455,18 @@ mod tests {
 
     #[test]
     fn reembed_failure_state_is_cleared_on_recovery() {
-        clear_reembed_failure();
-        report_reembed_failure("嵌入失败");
+        clear_failure(&LAST_REEMBED_FAILURE);
+        assert!(report_failure_once(&LAST_REEMBED_FAILURE, "嵌入失败"));
         assert_eq!(
             LAST_REEMBED_FAILURE.with(|c| c.borrow().clone()),
             Some("嵌入失败".to_string())
         );
-        clear_reembed_failure();
+        clear_failure(&LAST_REEMBED_FAILURE);
         assert_eq!(LAST_REEMBED_FAILURE.with(|c| c.borrow().clone()), None);
+    }
+
+    // 跨模块冒烟测试观测口（仅测试构建存在）。
+    pub(crate) fn is_embedded() -> bool {
+        super::EMBEDDED.load(std::sync::atomic::Ordering::Acquire)
     }
 }

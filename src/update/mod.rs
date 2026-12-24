@@ -11,8 +11,7 @@ mod version;
 
 pub use cache::init_cleanup_temp;
 
-use std::sync::atomic::Ordering;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONINFORMATION, MB_YESNO, SW_SHOWNORMAL};
@@ -69,37 +68,20 @@ const REG_VALUE_SKIPPED_VERSION: &str = "SkippedUpdateVersion";
 static NEXT_CHECK_TIME: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 
 pub fn load_auto_update_enabled() -> bool {
-    reg_read_dword(REG_PATH_APP, "EnableAutoUpdate")
-        .map(|v| v != 0)
-        .unwrap_or(true)
+    reg_read_dword(REG_PATH_APP, "EnableAutoUpdate").is_none_or(|v| v != 0)
 }
 
 pub fn save_auto_update_enabled(enabled: bool) {
-    reg_write_dword(
-        REG_PATH_APP,
-        "EnableAutoUpdate",
-        if enabled { 1 } else { 0 },
-    );
-}
-
-fn read_skipped_version() -> Option<String> {
-    reg_read_string(REG_PATH_APP, REG_VALUE_SKIPPED_VERSION)
-}
-
-fn record_skipped_version(version: &str) {
-    reg_write_string(REG_PATH_APP, REG_VALUE_SKIPPED_VERSION, version);
+    reg_write_dword(REG_PATH_APP, "EnableAutoUpdate", u32::from(enabled));
 }
 
 /// 判断当前可执行文件是否位于安装版目录（父目录存在 `unins000.exe`）。
 /// 仅安装版支持原地自更新；便携版提示用户去网页下载。
 fn is_installed_version() -> bool {
-    match std::env::current_exe() {
-        Ok(exe) => match exe.parent() {
-            Some(dir) => dir.join("unins000.exe").exists(),
-            None => false,
-        },
-        Err(_) => false,
-    }
+    std::env::current_exe().is_ok_and(|exe| {
+        exe.parent()
+            .is_some_and(|dir| dir.join("unins000.exe").exists())
+    })
 }
 
 pub fn start_auto_check() {
@@ -111,14 +93,11 @@ pub fn start_auto_check() {
         return;
     }
 
+    if let Some(t) = *NEXT_CHECK_TIME.lock().unwrap()
+        && Instant::now() < t
     {
-        let next = NEXT_CHECK_TIME.lock().unwrap();
-        if let Some(t) = *next
-            && Instant::now() < t
-        {
-            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
-            return;
-        }
+        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+        return;
     }
 
     spawn_update_worker(false);
@@ -136,9 +115,7 @@ pub fn start_manual_check() {
 fn spawn_update_worker(is_manual: bool) {
     if std::thread::Builder::new()
         .stack_size(UPDATE_WORKER_STACK_BYTES)
-        .spawn(move || {
-            update_check_worker(is_manual);
-        })
+        .spawn(move || update_check_worker(is_manual))
         .is_err()
     {
         UPDATE_IN_PROGRESS.store(false, Ordering::Release);
@@ -150,8 +127,8 @@ const _: () = assert!(
     "错误冷却不得长于正常冷却"
 );
 
-fn next_check_deadline(now: Instant, is_error: bool) -> Instant {
-    let cooldown_secs = if is_error {
+fn next_check_deadline(now: Instant, is_error: bool, busy: bool) -> Instant {
+    let cooldown_secs = if is_error || busy {
         AUTO_CHECK_ERROR_COOLDOWN_SECS
     } else {
         AUTO_CHECK_COOLDOWN_SECS
@@ -168,41 +145,38 @@ fn update_check_worker(is_manual: bool) {
     }
 
     if !is_manual {
-        let mut next = NEXT_CHECK_TIME.lock().unwrap();
-        *next = Some(next_check_deadline(
+        *NEXT_CHECK_TIME.lock().unwrap() = Some(next_check_deadline(
             Instant::now(),
-            should_use_error_cooldown(outcome.is_error, outcome.busy),
+            outcome.is_error,
+            outcome.busy,
         ));
     }
 
     reset_update_progress_after_check(&outcome);
 }
 
-fn should_use_error_cooldown(is_error: bool, busy: bool) -> bool {
-    is_error || busy
-}
-
 /// 推迟启动期自动检查一个冷却周期（relaunch 场景调用）。
 pub fn defer_initial_auto_check() {
-    let mut next = NEXT_CHECK_TIME.lock().unwrap();
-    *next = Some(Instant::now() + Duration::from_secs(AUTO_CHECK_COOLDOWN_SECS));
+    *NEXT_CHECK_TIME.lock().unwrap() = Some(next_check_deadline(Instant::now(), false, false));
 }
 
 #[derive(Debug)]
-enum CheckResult {
+enum CheckOutcome {
     NoUpdate,
     PortableFound(String),
     InstalledReady(VerifiedInstaller),
-    Error(String),
     /// R1：父进程已消失、且用户尚未确认安装 ⇒ 静默放弃（不下载、不弹框、不启安装器）。
-    /// 与 `Error` 分开：它既不该弹错误框，也不该回落代理或重试。
+    /// 与 `Err` 分开：它既不该弹错误框，也不该回落代理或重试。
     Abandoned,
 }
 
-fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
-    if ctx.abandoned() {
+fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> Result<CheckOutcome, String> {
+    let abandon = || {
         log_event!("父进程已退出且用户未确认安装，放弃本次更新检查");
-        return CheckResult::Abandoned;
+        Ok(CheckOutcome::Abandoned)
+    };
+    if ctx.abandoned() {
+        return abandon();
     }
 
     // 已知限制：单次 4KiB 元数据请求本身不可取消；仅在重试前复判 R1。
@@ -210,41 +184,29 @@ fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
     if response.is_err() {
         std::thread::sleep(Duration::from_millis(UPDATE_FETCH_RETRY_DELAY_MS));
         if ctx.abandoned() {
-            log_event!("父进程已退出且用户未确认安装，放弃本次更新检查");
-            return CheckResult::Abandoned;
+            return abandon();
         }
         response = fetch_url(GITHUB_HOST, VERSION_PATH, VERSION_METADATA_MAX_BYTES);
     }
 
-    let response = match response {
-        Ok(data) => data,
-        Err(e) => return CheckResult::Error(format!("获取版本文件失败: {e}")),
-    };
+    let response = response.map_err(|e| format!("获取版本文件失败: {e}"))?;
+    let text = String::from_utf8(response).map_err(|_| "版本文件编码不是 UTF-8".to_string())?;
+    let (latest_version, expected_hash_hex) = parse_update_metadata(&text)?;
 
-    let text = match String::from_utf8(response) {
-        Ok(t) => t,
-        Err(_) => return CheckResult::Error("版本文件编码不是 UTF-8".to_string()),
-    };
-
-    let metadata = match parse_update_metadata(&text) {
-        Ok(m) => m,
-        Err(e) => return CheckResult::Error(e),
-    };
-    let latest_version = metadata.version;
-    let expected_hash_hex = metadata.hash_hex;
-
-    let current_version = VERSION;
-    if !compare_versions(current_version, &latest_version) {
-        return CheckResult::NoUpdate;
+    if !compare_versions(VERSION, &latest_version) {
+        return Ok(CheckOutcome::NoUpdate);
     }
 
     // 自动检查跳过用户拒绝过的版本；手动检查不受限。
-    if !is_manual && read_skipped_version().as_deref() == Some(latest_version.as_str()) {
-        return CheckResult::NoUpdate;
+    if !is_manual
+        && reg_read_string(REG_PATH_APP, REG_VALUE_SKIPPED_VERSION).as_deref()
+            == Some(latest_version.as_str())
+    {
+        return Ok(CheckOutcome::NoUpdate);
     }
 
     if !is_installed_version() {
-        return CheckResult::PortableFound(latest_version.to_string());
+        return Ok(CheckOutcome::PortableFound(latest_version));
     }
 
     let asset_path =
@@ -256,59 +218,49 @@ fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
     // 下载/复用前的第二次 R1 检查：元数据抓取带一次 500ms 重试，其间父进程可能已退出；
     // 命中后连缓存复用（可能要对 256MiB 缓存重算哈希）也不必再做。
     if ctx.abandoned() {
-        log_event!("父进程已退出且用户未确认安装，放弃本次更新检查");
-        return CheckResult::Abandoned;
+        return abandon();
     }
 
     if let Some(verified) =
         verify_installer_with_retry(temp_path.clone(), &latest_version, &expected_hash_hex)
     {
-        return CheckResult::InstalledReady(verified);
+        return Ok(CheckOutcome::InstalledReady(verified));
     }
 
     let still_wanted = || !ctx.abandoned();
 
-    match fetch_verified_installer(
-        &temp_path,
-        GITHUB_HOST,
-        &download_path,
-        &expected_hash_hex,
-        &latest_version,
-        &still_wanted,
-    ) {
-        Ok(verified) => CheckResult::InstalledReady(verified),
-        Err(FetchFileError::Download(e)) => {
-            let proxy_path = format!("/{GITHUB_REPOSITORY_URL}/{asset_path}");
-            let mut proxy_errors = Vec::new();
-            for host in PROXY_HOSTS {
-                match fetch_verified_installer(
-                    &temp_path,
-                    host,
-                    &proxy_path,
-                    &expected_hash_hex,
-                    &latest_version,
-                    &still_wanted,
-                ) {
-                    Ok(verified) => return CheckResult::InstalledReady(verified),
-                    Err(FetchFileError::Download(pe)) => {
-                        proxy_errors.push(format!("{host}: {pe}"));
-                    }
-                    Err(FetchFileError::Local(pe)) => {
-                        return CheckResult::Error(format!(
-                            "主源失败({e}), 代理源失败({host}: {pe})"
-                        ));
-                    }
-                    Err(FetchFileError::Cancelled) => return CheckResult::Abandoned,
-                }
+    // 主源与代理源共用同一来源迭代：`Download` 类失败回落下一个源，`Local` 失败终止，
+    // `Cancelled` 按 R1 静默放弃。
+    let proxy_path = format!("/{GITHUB_REPOSITORY_URL}/{asset_path}");
+    let sources = std::iter::once((GITHUB_HOST, download_path.as_str()))
+        .chain(PROXY_HOSTS.iter().map(|host| (*host, proxy_path.as_str())));
+    let mut primary_error = String::new();
+    let mut proxy_errors = Vec::new();
+    for (index, (host, path)) in sources.enumerate() {
+        match fetch_verified_installer(
+            &temp_path,
+            host,
+            path,
+            &expected_hash_hex,
+            &latest_version,
+            &still_wanted,
+        ) {
+            Ok(verified) => return Ok(CheckOutcome::InstalledReady(verified)),
+            Err(FetchFileError::Download(e)) if index == 0 => primary_error = e,
+            Err(FetchFileError::Download(e)) => proxy_errors.push(format!("{host}: {e}")),
+            Err(FetchFileError::Local(e)) if index == 0 => return Err(e),
+            Err(FetchFileError::Local(e)) => {
+                return Err(format!(
+                    "主源失败({primary_error}), 代理源失败({host}: {e})"
+                ));
             }
-            CheckResult::Error(format!(
-                "主源失败({e}), 代理源失败({})",
-                proxy_errors.join("; ")
-            ))
+            Err(FetchFileError::Cancelled) => return Ok(CheckOutcome::Abandoned),
         }
-        Err(FetchFileError::Local(e)) => CheckResult::Error(e),
-        Err(FetchFileError::Cancelled) => CheckResult::Abandoned,
     }
+    Err(format!(
+        "主源失败({primary_error}), 代理源失败({})",
+        proxy_errors.join("; ")
+    ))
 }
 
 /// `--check-update` 子进程入口；stdout 协议与 R1/R2 规则见 `protocol.rs`。
@@ -318,10 +270,13 @@ pub fn subprocess_main(is_manual: bool, parent_pid: Option<u32>, parent_start: O
     configure_background_process();
     refresh_debug_log_flag();
 
-    let mut ctx = UpdateContext::new(parent_pid, parent_start);
+    let mut ctx = UpdateContext {
+        probe: ParentProbe::bind(parent_pid, parent_start),
+        user_confirmed: false,
+    };
 
     let result = do_update_check(is_manual, &ctx);
-    let is_error = matches!(result, CheckResult::Error(_));
+    let is_error = result.is_err();
     match complete_update_interaction(result, is_manual, &mut ctx) {
         SubprocessEnd::Done => {
             if let Err(e) = emit_protocol_line("DONE") {
@@ -355,24 +310,22 @@ pub fn install_handoff_main(
         return 1;
     };
     let app_exe = std::path::PathBuf::from(app_exe);
-    let Some(installer_path) = installer_path else {
-        log_event!("安装交接缺少安装包路径参数，恢复主程序");
+    let abandoned = |reason: &str| {
+        log_event!("安装交接缺少{reason}参数，恢复主程序");
         let _ = relaunch_main_app_at(&app_exe);
-        return 1;
+        1
+    };
+    let Some(installer_path) = installer_path else {
+        return abandoned("安装包路径");
     };
     let Some(expected_hash_hex) = installer_hash else {
-        log_event!("安装交接缺少安装包哈希参数，恢复主程序");
-        let _ = relaunch_main_app_at(&app_exe);
-        return 1;
+        return abandoned("安装包哈希");
     };
 
     // 身份绑定不可省略：对锁定句柄重算哈希再启动，排在等协调者退出前可借其只读锁挡第三方写者。
     // version 传空串（本路径无确认框）。
-    let Some(verified) = verify_installer_with_retry(
-        std::path::PathBuf::from(installer_path),
-        "",
-        &expected_hash_hex,
-    ) else {
+    let path = std::path::PathBuf::from(installer_path);
+    let Some(verified) = verify_installer_with_retry(path, "", &expected_hash_hex) else {
         log_event!("安装交接: 安装包重验失败（缺失/占用/哈希不符），恢复主程序");
         // 先拉起再弹框，避免模态框阻塞组件恢复。
         let _ = relaunch_main_app_at(&app_exe);
@@ -382,17 +335,16 @@ pub fn install_handoff_main(
     log_event!("安装交接: 安装包重验通过，等待协调者让出 exe 映像");
 
     // 等待协调者退出释放 exe 映像锁（有上界，超时交安装器兜底）。
-    {
-        let probe = ParentProbe::bind(parent_pid, parent_start);
-        if !probe.is_bound() {
-            // `Unbound`（无身份可查）与 `Gone`（已退出）都走到这里：无需等待，文案不宣称是哪一种。
-            log_event!("安装交接: 协调者不在或不可查，不等待，直接移交安装器");
-        } else if probe.wait_for_exit(MAIN_EXIT_WAIT_TIMEOUT_MS) {
-            log_event!("安装交接: 协调者已退出，exe 映像锁已释放");
-        } else {
-            log_event!("安装交接: 等待协调者退出超时，照常移交安装器（安装器侧兜底）");
+    let probe = ParentProbe::bind(parent_pid, parent_start);
+    match probe.wait_for_exit(MAIN_EXIT_WAIT_TIMEOUT_MS) {
+        // `Unbound`（无身份可查）与 `Gone`（已退出）都无需等待，文案不宣称是哪一种。
+        None => log_event!("安装交接: 协调者不在或不可查，不等待，直接移交安装器"),
+        Some(true) => log_event!("安装交接: 协调者已退出，exe 映像锁已释放"),
+        Some(false) => {
+            log_event!("安装交接: 等待协调者退出超时，照常移交安装器（安装器侧兜底）")
         }
     }
+    drop(probe);
 
     // 协调者已退出后再申请更新互斥量；获取失败仍继续交接（主程序已退出，不可无人接管）。
     let _update_mutex = acquire_update_mutex();
@@ -429,67 +381,56 @@ fn no_update_message(is_manual: bool, dev_build: bool, version: &str) -> Option<
 
 /// 用户交互与交接动作；每个模态框返回后复判 R1，用户点「是」后切入 R2。
 fn complete_update_interaction(
-    result: CheckResult,
+    result: Result<CheckOutcome, String>,
     is_manual: bool,
     ctx: &mut UpdateContext,
 ) -> SubprocessEnd {
+    if let Err(message) = &result {
+        log_event!("更新检查失败: {message}");
+    }
+    // R1 须先于弹框：父进程已退出时不弹任何框、不启动安装器。
+    if ctx.abandoned() {
+        return SubprocessEnd::Abandoned;
+    }
     match result {
-        CheckResult::Abandoned => SubprocessEnd::Abandoned,
-        CheckResult::NoUpdate => {
-            if ctx.abandoned() {
-                return SubprocessEnd::Abandoned;
-            }
+        Ok(CheckOutcome::Abandoned) => SubprocessEnd::Abandoned,
+        Ok(CheckOutcome::NoUpdate) => {
             if let Some(msg) = no_update_message(is_manual, DEV_BUILD, VERSION) {
                 show_info(&msg);
-                if ctx.abandoned() {
-                    return SubprocessEnd::Abandoned;
-                }
+                return finish_after_dialog(ctx, SubprocessEnd::Done);
             }
             SubprocessEnd::Done
         }
-        CheckResult::PortableFound(version) => {
-            if ctx.abandoned() {
-                return SubprocessEnd::Abandoned;
-            }
+        Ok(CheckOutcome::PortableFound(version)) => {
             let msg = format!("发现新版本 v{version}。\n是否打开网页下载免安装版？");
-            if show_yes_no(&msg) {
-                ctx.mark_user_confirmed();
+            if message_box(&msg, MB_YESNO | MB_ICONINFORMATION) == IDYES {
+                ctx.user_confirmed = true;
                 open_url(RELEASE_PAGE_URL);
             } else {
-                record_skipped_version(&version);
+                reg_write_string(REG_PATH_APP, REG_VALUE_SKIPPED_VERSION, &version);
             }
-            if ctx.abandoned() {
-                return SubprocessEnd::Abandoned;
-            }
-            SubprocessEnd::Done
+            finish_after_dialog(ctx, SubprocessEnd::Done)
         }
-        CheckResult::InstalledReady(verified) => {
-            if ctx.abandoned() {
-                return SubprocessEnd::Abandoned;
-            }
+        Ok(CheckOutcome::InstalledReady(verified)) => {
             let msg = format!(
                 "新版本 v{} 已准备就绪。\n是否立即关闭程序并安装？",
                 verified.version
             );
-            if !show_yes_no(&msg) {
-                record_skipped_version(&verified.version);
-                if ctx.abandoned() {
-                    return SubprocessEnd::Abandoned;
-                }
-                return SubprocessEnd::Done;
+            if message_box(&msg, MB_YESNO | MB_ICONINFORMATION) != IDYES {
+                reg_write_string(REG_PATH_APP, REG_VALUE_SKIPPED_VERSION, &verified.version);
+                return finish_after_dialog(ctx, SubprocessEnd::Done);
             }
-            ctx.mark_user_confirmed();
+            ctx.user_confirmed = true;
 
-            if let Err(e) = emit_protocol_line("EXIT_MAIN") {
-                if ctx.parent_alive() {
+            match emit_protocol_line("EXIT_MAIN") {
+                Ok(()) => log_event!("已发出 EXIT_MAIN，等待主进程退出"),
+                Err(e) if ctx.probe.is_alive() => {
                     // 父进程仍在却收不到 EXIT_MAIN，不会释放 exe 映像，按硬错误取消安装。
                     log_event!("EXIT_MAIN 写出失败 ({e})，主进程仍在，取消本次安装");
                     show_error(&format!("无法通知主程序退出，已取消安装: {e}"));
                     return SubprocessEnd::Done;
                 }
-                log_event!("EXIT_MAIN 写出失败 ({e})，但主进程已退出，继续安装");
-            } else {
-                log_event!("已发出 EXIT_MAIN，等待主进程退出");
+                Err(e) => log_event!("EXIT_MAIN 写出失败 ({e})，但主进程已退出，继续安装"),
             }
             wait_main_instance_gone();
 
@@ -504,21 +445,20 @@ fn complete_update_interaction(
             }
             SubprocessEnd::ExitMain
         }
-        CheckResult::Error(message) => {
-            log_event!("更新检查失败: {message}");
-            // R1 须先于弹框：父进程已退出时不弹失败框。
-            if ctx.abandoned() {
-                return SubprocessEnd::Abandoned;
-            }
-            if is_manual {
-                show_error(&format!("检查更新失败: {message}"));
-                if ctx.abandoned() {
-                    return SubprocessEnd::Abandoned;
-                }
-            }
-            SubprocessEnd::Done
+        Err(message) if is_manual => {
+            show_error(&format!("检查更新失败: {message}"));
+            finish_after_dialog(ctx, SubprocessEnd::Done)
         }
+        Err(_) => SubprocessEnd::Done,
     }
+}
+
+/// 模态框返回后复判 R1：父已消失且未确认安装则静默放弃，否则按 `end` 收尾。
+fn finish_after_dialog(ctx: &UpdateContext, end: SubprocessEnd) -> SubprocessEnd {
+    if !ctx.abandoned() {
+        return end;
+    }
+    SubprocessEnd::Abandoned
 }
 
 /// 看门狗收到 `WM_USER_UPDATE_ACTION` 时调用：复位进行中标志并触发退出序列。
@@ -526,10 +466,6 @@ pub fn handle_update_action() {
     UPDATE_IN_PROGRESS.store(false, Ordering::Release);
 
     crate::begin_exit();
-}
-
-fn show_yes_no(msg: &str) -> bool {
-    message_box(msg, MB_YESNO | MB_ICONINFORMATION) == IDYES
 }
 
 fn open_url(url: &str) {
@@ -555,11 +491,11 @@ mod tests {
     fn next_check_deadline_delta_matches_cooldown() {
         let now = Instant::now();
         assert_eq!(
-            next_check_deadline(now, true),
+            next_check_deadline(now, true, false),
             now + Duration::from_secs(AUTO_CHECK_ERROR_COOLDOWN_SECS)
         );
         assert_eq!(
-            next_check_deadline(now, false),
+            next_check_deadline(now, false, false),
             now + Duration::from_secs(AUTO_CHECK_COOLDOWN_SECS)
         );
     }
@@ -567,15 +503,25 @@ mod tests {
     #[test]
     fn next_check_deadline_is_strictly_in_the_future() {
         let now = Instant::now();
-        assert!(next_check_deadline(now, true) > now);
-        assert!(next_check_deadline(now, false) > now);
+        assert!(next_check_deadline(now, true, false) > now);
+        assert!(next_check_deadline(now, false, false) > now);
     }
 
     #[test]
     fn busy_result_must_not_take_the_normal_cooldown() {
-        assert!(should_use_error_cooldown(false, true));
-        assert!(should_use_error_cooldown(true, false));
-        assert!(!should_use_error_cooldown(false, false));
+        let now = Instant::now();
+        assert_eq!(
+            next_check_deadline(now, false, true),
+            now + Duration::from_secs(AUTO_CHECK_ERROR_COOLDOWN_SECS)
+        );
+        assert_eq!(
+            next_check_deadline(now, true, false),
+            now + Duration::from_secs(AUTO_CHECK_ERROR_COOLDOWN_SECS)
+        );
+        assert_eq!(
+            next_check_deadline(now, false, false),
+            now + Duration::from_secs(AUTO_CHECK_COOLDOWN_SECS)
+        );
     }
 
     #[test]

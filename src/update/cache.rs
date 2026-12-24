@@ -20,42 +20,36 @@ pub(super) fn get_update_helper_path() -> std::path::PathBuf {
     app_data_dir().join(UPDATE_HELPER_FILE_NAME)
 }
 
+fn locked_installer_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(FILE_SHARE_READ_ONLY);
+    options
+}
+
 pub(super) fn open_locked_installer(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ_ONLY)
-        .open(path)
+    locked_installer_options().open(path)
 }
 
 pub(super) fn create_locked_installer(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .share_mode(FILE_SHARE_READ_ONLY)
-        .open(path)
+    let mut options = locked_installer_options();
+    options.write(true).create_new(true);
+    options.open(path)
 }
 
 /// 启动期清理：交接副本按年龄门控避开活跃交接；安装包仅删超期残留（有效期内由哈希决定复用）。
 pub fn init_cleanup_temp() {
     // 交接副本按年龄门控避开「复制 → spawn」窗口；运行中映像占用时删除失败静默忽略。
-    let helper_path = get_update_helper_path();
-    let helper_stale = std::fs::metadata(&helper_path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|mtime| mtime.elapsed().ok())
-        .is_some_and(|age| age.as_secs() > UPDATE_HELPER_STALE_SECS);
-    if helper_stale {
-        let _ = std::fs::remove_file(&helper_path);
-    }
+    remove_if_stale(&get_update_helper_path(), UPDATE_HELPER_STALE_SECS);
+    remove_if_stale(&get_temp_installer_path(), INSTALLER_CACHE_MAX_AGE_SECS);
+}
 
-    let path = get_temp_installer_path();
-    let expired = std::fs::metadata(&path)
+fn remove_if_stale(path: &std::path::Path, max_age_secs: u64) {
+    let stale = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
         .ok()
-        .and_then(|meta| meta.modified().ok())
         .and_then(|mtime| mtime.elapsed().ok())
-        .is_some_and(|age| age.as_secs() > INSTALLER_CACHE_MAX_AGE_SECS);
-    if expired {
-        let _ = std::fs::remove_file(&path);
+        .is_some_and(|age| age.as_secs() > max_age_secs);
+    if stale {
+        let _ = std::fs::remove_file(path);
     }
 }
