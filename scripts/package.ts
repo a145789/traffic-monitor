@@ -1,13 +1,9 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
-import { execSync } from "child_process";
+import { readFileSync, existsSync, mkdirSync } from "fs";
+import { execFileSync } from "child_process";
 
 const tag = process.argv[2] || "";
 
 const cargoToml = readFileSync("Cargo.toml", "utf-8");
-const issFile = readFileSync("installer.iss", "utf-8");
-// dev 打包改版本后构建会同步改写 Cargo.lock 中的根包版本，提前保存以便恢复，避免时间戳版本脏改被误提交。
-const cargoLock = existsSync("Cargo.lock") ? readFileSync("Cargo.lock", "utf-8") : null;
-
 const versionMatch = cargoToml.match(/^version\s*=\s*"(.+)"/m);
 if (!versionMatch) {
   console.error("Cannot read version from Cargo.toml");
@@ -30,7 +26,7 @@ function findISCC(): string | null {
     if (existsSync(p)) return p;
   }
   try {
-    return execSync("where ISCC.exe", { encoding: "utf-8" }).trim().split("\n")[0];
+    return execFileSync("where", ["ISCC.exe"], { encoding: "utf-8" }).trim().split(/\r?\n/)[0];
   } catch {
     return null;
   }
@@ -42,40 +38,28 @@ if (!iscc) {
   process.exit(1);
 }
 
+// TRAFFIC_MONITOR_DEV_BUILD 为开发版唯一真值源（build.rs → config::DEV_BUILD）：
+// 带 tag 时经构建期环境变量与 ISPP /D 注入，全程不改写受跟踪文件；常规打包显式删除避免继承外部环境。
+const buildEnv = { ...process.env };
 if (tag) {
-  console.log(`Patching version: ${baseVersion} → ${taggedVersion}`);
-  writeFileSync("Cargo.toml", cargoToml.replace(/^version\s*=\s*".*"/m, `version = "${taggedVersion}"`));
-  writeFileSync("installer.iss", issFile.replace(/^AppVersion=.*/m, `AppVersion=${taggedVersion}`));
+  console.log(`Building dev version: ${baseVersion} → ${taggedVersion}`);
+  buildEnv.TRAFFIC_MONITOR_DEV_BUILD = "1";
+  buildEnv.TRAFFIC_MONITOR_VERSION_OVERRIDE = taggedVersion;
+} else {
+  delete buildEnv.TRAFFIC_MONITOR_DEV_BUILD;
+  delete buildEnv.TRAFFIC_MONITOR_VERSION_OVERRIDE;
 }
 
-try {
-  console.log("Building release...");
-  // TRAFFIC_MONITOR_DEV_BUILD 为开发版唯一真值源（build.rs → config::DEV_BUILD）：
-  // 带 tag 时注入；常规打包显式删除，避免继承外部环境变量。
-  const buildEnv = { ...process.env };
-  if (tag) {
-    buildEnv.TRAFFIC_MONITOR_DEV_BUILD = "1";
-  } else {
-    delete buildEnv.TRAFFIC_MONITOR_DEV_BUILD;
-  }
-  execSync("cargo build --release", { stdio: "inherit", env: buildEnv });
+console.log("Building release...");
+execFileSync("cargo", ["build", "--release", "--locked"], { stdio: "inherit", env: buildEnv });
 
-  if (!existsSync("Output")) {
-    mkdirSync("Output");
-  }
-
-  console.log("Compiling installer...");
-  execSync(`& "${iscc}" installer.iss`, { stdio: "inherit", shell: "powershell" });
-
-  console.log(`\nDone! Installer: Output\\TrafficMonitor-Setup-${taggedVersion}.exe`);
-  if (tag) console.log(`Version: ${taggedVersion}`);
-} finally {
-  if (tag) {
-    console.log(`Restoring version: ${baseVersion}`);
-    writeFileSync("Cargo.toml", cargoToml);
-    writeFileSync("installer.iss", issFile);
-    if (cargoLock !== null) {
-      writeFileSync("Cargo.lock", cargoLock);
-    }
-  }
+if (!existsSync("Output")) {
+  mkdirSync("Output");
 }
+
+console.log("Compiling installer...");
+const isccArgs = tag ? [`/DAppVersionOverride=${taggedVersion}`, "installer.iss"] : ["installer.iss"];
+execFileSync(iscc, isccArgs, { stdio: "inherit" });
+
+console.log(`\nDone! Installer: Output\\TrafficMonitor-Setup-${taggedVersion}.exe`);
+if (tag) console.log(`Version: ${taggedVersion}`);

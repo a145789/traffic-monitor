@@ -3,6 +3,8 @@ name = "traffic-monitor"
 version = "1.8.1"
 edition = "2024"
 rust-version = "1.95"
+description = "Windows 11 taskbar system monitor widget (CPU, memory, network)"
+repository = "https://github.com/a145789/traffic-monitor"
 
 [profile.release]
 opt-level = "z"

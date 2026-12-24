@@ -2,7 +2,7 @@
 
 use windows::Win32::UI::WindowsAndMessaging::WM_USER;
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("TRAFFIC_MONITOR_VERSION");
 
 /// 是否为开发版构建；真值源是 `build.rs` 注入的环境变量，不是版本号后缀。
 pub const DEV_BUILD: bool = option_env!("TRAFFIC_MONITOR_DEV_BUILD").is_some();

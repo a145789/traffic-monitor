@@ -86,7 +86,7 @@ cargo test --locked -- --ignored --test-threads=1
 ```
 
 - Cargo 门禁统一带 `--locked`，不得顺手改写 `Cargo.lock`。
-- 修改 `Cargo.toml` 依赖或根包版本时须同提交更新 `Cargo.lock`；`scripts/package.ts` 的临时 dev 版本改写不得提交。
+- 修改 `Cargo.toml` 依赖或根包版本时须同提交更新 `Cargo.lock`；`scripts/package.ts dev` 通过构建期环境变量与 ISPP 注入版本，不改写受跟踪文件。
 - `Cargo.toml` 的 `rust-version` 是 MSRV 唯一来源，CI 的 MSRV job 须与其对账。
 - 依赖面、profile、工具链或链接方式变化后须重跑 release build。
 
@@ -95,7 +95,7 @@ cargo test --locked -- --ignored --test-threads=1
 ```bash
 bun scripts/release.ts <version>   # 校验基线、更新三方版本与 lock、提交打 tag 并推送
 bun scripts/package.ts             # 本地常规安装包
-bun scripts/package.ts dev         # 本地开发包（不参与升级，结束后恢复临时版本）
+bun scripts/package.ts dev         # 本地开发包（不参与升级，不改写受跟踪文件）
 ```
 
 - 发版脚本仅在干净的 `main` 上运行；若改写版本或创建本地 commit/tag 后失败，按输出续做，勿直接重跑。
