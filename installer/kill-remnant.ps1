@@ -23,13 +23,11 @@ param(
     [switch]$DryRun
 )
 
-# 身份约束缺失时一律不杀：路径比较是唯一把「同名进程」钉到本次升级目标的条件。
 if ([string]::IsNullOrEmpty($Expected)) {
     Write-Output '筛选器：未提供 -Expected，不终止任何进程。'
     exit 0
 }
 
-# 安装器所在会话，供候选进程比较。
 $currentSession = (Get-Process -Id $PID).SessionId
 
 # 候选来源：-Processes 由调用方喂入（验收/演练用构造记录），缺省才枚举本机进程。
@@ -49,7 +47,6 @@ else {
     }
 }
 
-# 三个必要条件全部满足才是目标；条件取不到数据即不匹配（$null 比较自然为假）。
 $targets = @($candidates | Where-Object {
         ($_.ExecutablePath -eq $Expected) -and
         ($_.SessionId -eq $currentSession) -and
@@ -73,7 +70,6 @@ foreach ($target in $targets) {
     }
 }
 
-# 演练只列清单，不杀也就无需自检。
 if ($DryRun) {
     exit 0
 }

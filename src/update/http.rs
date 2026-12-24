@@ -64,7 +64,7 @@ struct HttpGet {
 }
 
 impl HttpGet {
-    fn open(host: &str, path: &str) -> Result<Self, FetchFileError> {
+    fn open(host: &str, path: &str) -> Result<Self, String> {
         let agent = to_wide(APP_TITLE);
         let host_wide = to_wide(host);
         let path_wide = to_wide(path);
@@ -86,10 +86,10 @@ impl HttpGet {
             )
         };
         if handles.h_session.is_null() {
-            return Err(FetchFileError::Download(friendly_error(
+            return Err(friendly_error(
                 "初始化网络库",
                 windows::core::Error::from_thread(),
-            )));
+            ));
         }
 
         // SAFETY: h_session 有效；超时值均为正 i32 毫秒数。
@@ -102,7 +102,7 @@ impl HttpGet {
                 HTTP_TIMEOUT_MS,
                 HTTP_TIMEOUT_MS,
             )
-            .map_err(|e| FetchFileError::Download(friendly_error("设置网络超时", e)))?;
+            .map_err(|e| friendly_error("设置网络超时", e))?;
         }
 
         let port = INTERNET_DEFAULT_HTTPS_PORT;
@@ -111,10 +111,10 @@ impl HttpGet {
         handles.h_connect =
             unsafe { WinHttpConnect(handles.h_session, PCWSTR(host_wide.as_ptr()), port, 0) };
         if handles.h_connect.is_null() {
-            return Err(FetchFileError::Download(friendly_error(
+            return Err(friendly_error(
                 "建立网络连接",
                 windows::core::Error::from_thread(),
-            )));
+            ));
         }
 
         // SAFETY: h_connect 有效；path_wide 为 NUL 终止宽字符串；其余取安全默认值。
@@ -130,20 +130,20 @@ impl HttpGet {
             )
         };
         if handles.h_request.is_null() {
-            return Err(FetchFileError::Download(friendly_error(
+            return Err(friendly_error(
                 "创建网络请求",
                 windows::core::Error::from_thread(),
-            )));
+            ));
         }
 
         // SAFETY: h_request 有效；GET 无附加缓冲区；响应缓冲由 API 内部分配。
         unsafe {
             WinHttpSendRequest(handles.h_request, None, Some(std::ptr::null()), 0, 0, 0)
-                .map_err(|e| FetchFileError::Download(friendly_error("发送网络请求", e)))?;
+                .map_err(|e| friendly_error("发送网络请求", e))?;
         }
         unsafe {
             WinHttpReceiveResponse(handles.h_request, std::ptr::null_mut())
-                .map_err(|e| FetchFileError::Download(friendly_error("接收网络响应", e)))?;
+                .map_err(|e| friendly_error("接收网络响应", e))?;
         }
 
         let mut status_code: u32 = 0;
@@ -159,23 +159,21 @@ impl HttpGet {
                 &mut status_code_size,
                 std::ptr::null_mut(),
             )
-            .map_err(|e| FetchFileError::Download(friendly_error("获取响应状态码", e)))?;
+            .map_err(|e| friendly_error("获取响应状态码", e))?;
         }
 
         if status_code != HTTP_OK {
-            return Err(FetchFileError::Download(format!(
-                "HTTP 状态码错误: {status_code}"
-            )));
+            return Err(format!("HTTP 状态码错误: {status_code}"));
         }
 
         Ok(Self { handles })
     }
 
-    fn for_each_chunk(
+    fn for_each_chunk<E: From<String>>(
         self,
         max_response_bytes: usize,
-        mut on_chunk: impl FnMut(&[u8]) -> Result<(), FetchFileError>,
-    ) -> Result<(), FetchFileError> {
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut buf = vec![0u8; HTTP_READ_CHUNK_BYTES];
         let mut total: usize = 0;
         loop {
@@ -184,7 +182,7 @@ impl HttpGet {
             // SAFETY: h_request 有效；&mut available 是有效的 u32 输出参数。
             unsafe {
                 WinHttpQueryDataAvailable(self.handles.h_request, &mut available)
-                    .map_err(|e| FetchFileError::Download(friendly_error("查询响应数据大小", e)))?;
+                    .map_err(|e| friendly_error("查询响应数据大小", e))?;
             }
 
             if available == 0 {
@@ -193,9 +191,7 @@ impl HttpGet {
 
             let remaining = max_response_bytes.saturating_sub(total);
             if remaining == 0 {
-                return Err(FetchFileError::Download(format!(
-                    "响应数据超过大小上限 ({max_response_bytes} 字节)"
-                )));
+                return Err(format!("响应数据超过大小上限 ({max_response_bytes} 字节)").into());
             }
             let chunk_len = (available as usize)
                 .min(HTTP_READ_CHUNK_BYTES)
@@ -210,7 +206,7 @@ impl HttpGet {
                     chunk_len as u32,
                     &mut read,
                 )
-                .map_err(|e| FetchFileError::Download(friendly_error("读取响应数据", e)))?;
+                .map_err(|e| friendly_error("读取响应数据", e))?;
             }
 
             let read = read as usize;
@@ -218,9 +214,7 @@ impl HttpGet {
                 break;
             }
             if read > chunk_len {
-                return Err(FetchFileError::Download(
-                    "WinHTTP 返回了超过目标缓冲区的读取长度".to_string(),
-                ));
+                return Err("WinHTTP 返回了超过目标缓冲区的读取长度".to_string().into());
             }
             on_chunk(&buf[..read])?;
             total += read;
@@ -235,22 +229,14 @@ pub(super) fn fetch_url(
     path: &str,
     max_response_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let map_err = |e: FetchFileError| match e {
-        // 本路径无本地故障来源（收集闭包只做 Vec 写入），此臂仅为穷尽匹配；
-        // 若将来在此引入 Local，必须同步改 fetch_url 的返回类型或调用方分支。
-        FetchFileError::Download(msg) | FetchFileError::Local(msg) => msg,
-        // 本路径不注入取消谓词（元数据仅 4KiB、单次请求），此臂同样只为穷尽匹配。
-        FetchFileError::Cancelled => "下载已取消".to_string(),
-    };
-    let conn = HttpGet::open(host, path).map_err(map_err)?;
+    let conn = HttpGet::open(host, path)?;
     let mut response = Vec::new();
     {
-        let collect = |data: &[u8]| -> Result<(), FetchFileError> {
+        let collect = |data: &[u8]| -> Result<(), String> {
             response.extend_from_slice(data);
             Ok(())
         };
-        conn.for_each_chunk(max_response_bytes, collect)
-            .map_err(map_err)?;
+        conn.for_each_chunk(max_response_bytes, collect)?;
     }
 
     Ok(response)
@@ -266,9 +252,13 @@ pub(super) fn fetch_url(
 pub(super) enum FetchFileError {
     Download(String),
     Local(String),
-    /// 取消谓词在下发数据块时不成立。**不得与下载失败同义**：把「父进程已消失、
-    /// 本次动作已无人要」归成 `Download` 会触发一次完整的第三方代理重下。
     Cancelled,
+}
+
+impl From<String> for FetchFileError {
+    fn from(msg: String) -> Self {
+        Self::Download(msg)
+    }
 }
 
 /// `should_continue` 由调用方注入（父进程存活判定），每个数据块判一次（粒度即块大小）；返回
@@ -282,7 +272,7 @@ pub(super) fn fetch_to_file(
 ) -> Result<(), FetchFileError> {
     use std::io::Write;
 
-    let conn = HttpGet::open(host, path)?;
+    let conn = HttpGet::open(host, path).map_err(FetchFileError::Download)?;
     {
         let consume = |data: &[u8]| -> Result<(), FetchFileError> {
             if !should_continue() {

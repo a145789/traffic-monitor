@@ -61,8 +61,6 @@ Flags: nowait postinstall runasoriginaluser
 [Code]
 // 安装交接实行“先礼后兵”：拷贝阶段前先请求旧实例优雅退出并等待其消失，
 // 随后无条件对残留实例做有限次强制终止；强杀永远是兜底而非首选。
-// 顺序证据：拷贝阶段前“优雅退出等待→无条件强杀”——CurStepChanged(ssInstall)
-// 依次调用 RequestGracefulExit、WaitForSingleInstanceGone、ForceKillRemnant。
 // 强杀必须无条件执行而不能以“互斥量仍在”为门：单例互斥量消失只证明主实例退出，
 // 不证明 {app} 下的 exe 映像已无人占用——旧版更新协调者（--check-update 子进程）
 // 刻意不持有单例互斥量，却与主程序共用同一个 exe 映像，它若在复制阶段仍存活，
@@ -75,30 +73,15 @@ const
   // 两处 Rust 等待（main.rs 的 quit_existing_instance、update 的 wait_main_instance_gone）
   // 均以此为上限，超时后由下方 ForceKillRemnant / 安装器内 taskkill 兜底。
   GracefulWaitTimeoutMs = 5000;
-  // 兜底强杀的最大轮次；每轮重新枚举残留进程并复查单例互斥量。
   ForceKillMaxAttempts = 3;
-  // 兜底强杀筛选器的包内文件名：由 [Files] 的 dontcopy 项提供，
-  // ForceKillRemnant 用 ExtractTemporaryFile 释放到 {tmp} 后以 -File 调用。
   KillRemnantScript = 'kill-remnant.ps1';
 
-function InitializeSetup(): Boolean;
-begin
-  // 刻意不在初始化阶段终止任何进程：此时用户尚未确认安装，
-  // “打开看看再取消”不得产生任何破坏性后果；是否已有实例运行，
-  // 交给 AppMutex 门控在启动时识别并提示用户自行关闭。
-  Result := True;
-end;
-
-// 仅在非静默安装时更新向导状态栏；静默安装无向导可写。
 procedure SetInstallStatus(const Msg: String);
 begin
   if not WizardSilent() then
     WizardForm.StatusLabel.Caption := Msg;
 end;
 
-// 请求已安装实例优雅退出：调用安装目录下旧版 exe 的 --quit 入口，
-// 由其看门狗窗口执行托盘清理与消息循环退出。全新安装（目录下尚无旧版）
-// 或启动失败时直接返回，后续等待会自然通过。
 procedure RequestGracefulExit;
 var
   ExePath: String;
@@ -111,9 +94,7 @@ begin
   Exec(ExePath, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-// 轮询单例互斥量直到其消失（旧实例完全退出）或超时；
-// 返回 True 表示可安全覆写文件。
-function WaitForSingleInstanceGone(TimeoutMs: Integer): Boolean;
+procedure WaitForSingleInstanceGone(TimeoutMs: Integer);
 var
   Elapsed: Integer;
 begin
@@ -121,22 +102,12 @@ begin
   while Elapsed < TimeoutMs do
   begin
     if not CheckForMutexes('TrafficMonitor_Mutex_Instance') then
-    begin
-      Result := True;
       Exit;
-    end;
     Sleep(100);
     Elapsed := Elapsed + 100;
   end;
-  Result := not CheckForMutexes('TrafficMonitor_Mutex_Instance');
 end;
 
-// 超时兜底：调用外置筛选器（installer\kill-remnant.ps1）终止残留实例，最多重复
-// ForceKillMaxAttempts 轮。按进程名筛选仍覆盖全机器所有同名进程，真正的收窄来自
-// 脚本里的三个必要条件：可执行文件完整路径等于本次升级的 {app}、进程会话等于安装器
-// 所在会话、命令行取得到（命令行内容不参与筛选——旧版更新协调者不持单例互斥量却
-// 占用着待覆写的 exe 映像，必须在复制阶段前一并清掉，见模块头说明）。
-// 本过程只做「少杀」，不做跨会话清理——异会话残留退回安装器原生文件占用提示。
 // 刻意不用 /T 树杀，避免连带其子进程。
 // 脚本路径与 -Expected 只作为参数传给 -File，不拼进 PowerShell 源码，避免引号、
 // %FOO%、中文、8.3 短路径的多层转义。每轮的完成判定来自脚本退出码：脚本强杀后
@@ -149,7 +120,6 @@ var
   ResultCode: Integer;
   KillCmd: String;
 begin
-  // dontcopy 的文件不随安装复制：必须先释放到 {tmp} 才能以 -File 调用。
   ExtractTemporaryFile(KillRemnantScript);
   KillCmd :=
     '/C powershell -NoProfile -ExecutionPolicy Bypass -File "' +
@@ -171,10 +141,7 @@ begin
   if CurStep = ssInstall then
   begin
     RequestGracefulExit;
-    // 返回值必须被使用（也顺手把超时告知向导）：优雅等待超时说明旧实例没退干净，
-    // 接下来的强杀轮次是真正在做事，不是空跑。
-    if not WaitForSingleInstanceGone(GracefulWaitTimeoutMs) then
-      SetInstallStatus('旧版本未响应，正在结束残留进程…');
+    WaitForSingleInstanceGone(GracefulWaitTimeoutMs);
     ForceKillRemnant;
   end;
 end;

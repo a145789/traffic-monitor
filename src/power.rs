@@ -30,58 +30,38 @@ use crate::util::{AtomicHwnd, AtomicPowerNotify, log_event, show_error};
 /// legacy 显示器开关订阅（`GUID_MONITOR_POWER_ON`）的注册句柄。
 static POWER_NOTIFY_HANDLE: AtomicPowerNotify = AtomicPowerNotify::new();
 /// 控制台显示状态订阅（`GUID_CONSOLE_DISPLAY_STATE`）的注册句柄。
-///
-/// 与 `POWER_NOTIFY_HANDLE` 并列而不是共用一个槽：两个订阅点各有独立的注册/注销配对，共用
-/// 一个原子会让「后注册的覆盖先注册的」变成注销泄漏。
 static DISPLAY_NOTIFY_HANDLE: AtomicPowerNotify = AtomicPowerNotify::new();
 /// 休眠/唤醒定向订阅（`RegisterSuspendResumeNotification`）的注册句柄。
-///
-/// 主窗口嵌入任务栏后是跨进程 `WS_CHILD`，接收不到 `PBT_APMSUSPEND` 这类顶层广播；
-/// 定向注册让休眠位在嵌入后仍有可达的生产者。
 static SUSPEND_NOTIFY_HANDLE: AtomicPowerNotify = AtomicPowerNotify::new();
 /// 已注册会话通知的窗口句柄；`None` 表示当前无注册。重建路径据此在销毁
 /// 旧窗口前配对注销，避免每次 Explorer 重启留下悬空注册。
 static SESSION_NOTIFY_HWND: AtomicHwnd = AtomicHwnd::new();
 
-/// 只读观测 legacy 显示器开关订阅句柄（`#[cfg(test)]` 冒烟测试用，不暴露写入口）。
-/// 收敛：缺失由恢复调度器周期静默补齐。
 #[cfg(test)]
 pub(crate) fn power_notify_handle() -> Option<HPOWERNOTIFY> {
     POWER_NOTIFY_HANDLE.load()
 }
 
-/// 只读观测控制台显示状态订阅句柄（`#[cfg(test)]` 冒烟测试用）。
-/// 写读收敛与 [`power_notify_handle`] 同构。
 #[cfg(test)]
 pub(crate) fn display_notify_handle() -> Option<HPOWERNOTIFY> {
     DISPLAY_NOTIFY_HANDLE.load()
 }
 
-/// 只读观测休眠/唤醒定向订阅句柄（`#[cfg(test)]` 冒烟测试用）。
-/// 写读收敛与 [`power_notify_handle`] 同构。
 #[cfg(test)]
 pub(crate) fn suspend_notify_handle() -> Option<HPOWERNOTIFY> {
     SUSPEND_NOTIFY_HANDLE.load()
 }
 
-/// 只读观测已注册会话通知的窗口句柄（`#[cfg(test)]` 冒烟测试用，不暴露写入口）。
-/// 注册成功才记位；重建路径在 `DestroyWindow` 旧窗口前配对注销。
 #[cfg(test)]
 pub(crate) fn session_notify_hwnd() -> Option<HWND> {
     SESSION_NOTIFY_HWND.load()
 }
 
-/// 仅测试可用的写入口：预置「会话通知已注册」这一状态。
-/// 生产路径没有写入口——注册成功才记位是唯一记位纪律，写入口只在测试构建里存在（与
-/// `AtomicHwnd::store_raw` 同一手法），供恢复能力表断言「句柄非空 ⇒ 本轮不重注册」。
 #[cfg(test)]
 pub(crate) fn store_session_notify_raw(hwnd: HWND) {
     SESSION_NOTIFY_HWND.store(hwnd);
 }
 
-/// 注册休眠/唤醒定向订阅。句柄存入 [`SUSPEND_NOTIFY_HANDLE`] 供配对注销。
-/// 用 `RegisterSuspendResumeNotification`（Win8+）把 APM 事件定向投递到本窗口：APM 本身是
-/// 顶层广播，主窗口嵌入任务栏后收不到，只有定向订阅才让休眠位仍有可达的生产者。
 fn register_suspend_resume(hwnd: HWND) -> Result<(), String> {
     // SAFETY: hwnd 是当前主窗口句柄；注册只登记「把通知投递到该窗口」，不解引用
     // 调用方内存；返回句柄存入具名原子供配对注销。
@@ -92,7 +72,6 @@ fn register_suspend_resume(hwnd: HWND) -> Result<(), String> {
     }
 }
 
-/// 注册 legacy 显示器开关订阅（`GUID_MONITOR_POWER_ON`）。
 fn register_monitor_power_on(hwnd: HWND) -> Result<(), String> {
     // SAFETY: 同 `register_suspend_resume`。
     unsafe {
@@ -106,9 +85,6 @@ fn register_monitor_power_on(hwnd: HWND) -> Result<(), String> {
     }
 }
 
-/// 注册控制台显示状态订阅（`GUID_CONSOLE_DISPLAY_STATE`）。
-/// 与 legacy 订阅点并存：S0 息屏只发这一个，而 legacy 是否仍投递属未验证行为；两者写同一个
-/// `SUSPEND_REASON_MONITOR` 位，重复事件被位集幂等吸收。
 fn register_console_display_state(hwnd: HWND) -> Result<(), String> {
     // DEVICE_NOTIFY_WINDOW_HANDLE = 0；误用 SERVICE_HANDLE(1) 会把 HWND 当服务句柄，
     // 返回 ERROR_SERVICE_NOT_IN_EXE (0x8007043B)。SAFETY: 同 `register_suspend_resume`。
@@ -170,11 +146,6 @@ pub(crate) fn unregister_power_notifications() {
     }
 }
 
-/// 静默补注册缺失的电源/显示器订阅（恢复调度器每个周期调用一次）。
-/// **句柄本身就是「该项订阅是否还在」的唯一真值源**：为空 ⇔ 不在。订阅不在就再也收不到对应
-/// 通知——休眠位失去生产者、显示器开关再也不会置 `MONITOR` 位——省电语义会静默失效到下一次
-/// Explorer 重建或进程重启。因此必须按句柄在周期 tick 上补，而不能只在「别的同源事件」里重
-/// 注册：那些事件正是靠这条订阅才会到达。失败只留 release 日志，绝不弹框；下个周期继续补。
 pub(crate) fn ensure_power_notifications(hwnd: HWND) {
     if SUSPEND_NOTIFY_HANDLE.load().is_none()
         && let Err(e) = register_suspend_resume(hwnd)
@@ -217,9 +188,6 @@ pub(crate) fn register_session_notification(hwnd: HWND) {
     }
 }
 
-/// `WTSRegisterSessionNotification` 的唯一调用点：成功才记位。
-/// 失败时无配对可注销，记位会让状态位谎报存在注册；启动/重建路径与恢复调度的静默补注册
-/// 共用本函数，注册纪律只有一份实现。
 fn wts_register_session_notification(hwnd: HWND) -> windows::core::Result<()> {
     // SAFETY: hwnd 是当前主窗口句柄；注册只登记「把会话切换通知投递到该窗口」，
     // 不解引用调用方内存，也不要求调用方内存存活到注册之后；注册结果以 HWND 值

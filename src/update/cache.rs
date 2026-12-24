@@ -18,9 +18,6 @@ pub(super) fn get_temp_installer_path() -> std::path::PathBuf {
     app_data_dir().join(TEMP_FILE_NAME)
 }
 
-/// 安装交接副本进程的落盘路径：与安装包缓存同目录。
-/// 副本不是缓存——它是每次交接临时落盘的自身副本；残留由 [`init_cleanup_temp`] 按
-/// [`UPDATE_HELPER_STALE_SECS`] 年龄门控清理（门控理由见该函数注释）。
 pub(super) fn get_update_helper_path() -> std::path::PathBuf {
     app_data_dir().join(UPDATE_HELPER_FILE_NAME)
 }

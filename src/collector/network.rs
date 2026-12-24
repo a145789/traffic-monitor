@@ -62,26 +62,21 @@ thread_local! {
     static CACHE_BUILT_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-/// 一个合资格接口（结构合格且重建时 Up）的缓存条目。
 #[derive(Clone, Copy)]
 struct CachedInterface {
     luid: u64,
-    /// 重建时刻该接口是否属于「虚拟网卡偏好」：非硬件接口或名字命中虚拟设备关键字。
-    /// 只作偏好不决定生死，每 tick 与 `OperStatus` 等动态判据一起参与 [`fill_candidates`]，
-    /// 保留既有零候选救回语义。
-    blacklisted: bool,
+    virtual_preferred_out: bool,
 }
 
-/// 本周期从 `GetIfEntry2` 现取的候选行。
 struct QueriedRow {
     row: MIB_IF_ROW2,
-    blacklisted: bool,
+    virtual_preferred_out: bool,
 }
 
 /// 接口变更通知置位的缓存失效标志。
 ///
 /// 写方：`on_ip_interface_change` 回调（系统只保证回调串行，不承诺固定线程）；
-/// 读/清方：UI 线程 `cache_needs_rebuild` 用 `swap(false)` 消费。回调只置这一位原子量，
+/// 读/清方：UI 线程 `take_cache_rebuild_needed` 用 `swap(false)` 消费。回调只置这一位原子量，
 /// 不执行枚举、不访问 UI 线程独占的 `thread_local!`，也不在回调内取消注册。
 static CACHE_INVALIDATED: AtomicBool = AtomicBool::new(false);
 
@@ -132,9 +127,6 @@ pub(crate) fn sampling_history_len() -> usize {
 /// 仅由 UI 线程调用：计数自增/清零与退避边沿判定全在同一线程内完成，故可用 Relaxed 派生
 /// 退避谓词。
 ///
-/// 每周期不再全量枚举接口：候选 LUID 缓存在 `CANDIDATE_CACHE`，本周期用 `GetIfEntry2`
-/// 逐个现取并重新判定动态状态。缓存重建的触发源有三类：首次/上次失败（`None`）、接口变更
-/// 通知置位的失效标志、低频全量刷新兜底（`BLACKLIST_REFRESH_SECS`）。
 /// 采集失败（全量枚举失败或单接口查询失败）按「不可用」早退：保持上次展示值、差分基线与
 /// 断网退避计数不变，不把 API 故障伪装成零流量。
 pub fn collect_network(hwnd: HWND) {
@@ -142,7 +134,7 @@ pub fn collect_network(hwnd: HWND) {
 
     let mut rebuilt_this_tick = false;
     loop {
-        if cache_needs_rebuild() {
+        if take_cache_rebuild_needed() {
             if !rebuild_cache() {
                 // 全量枚举失败：保留失效标志，下个周期继续尝试重建（不能因 TTL 未到沿用旧缓存）。
                 CACHE_INVALIDATED.store(true, Ordering::Release);
@@ -169,7 +161,6 @@ pub fn collect_network(hwnd: HWND) {
                     // 刚重建过仍查不到接口：按采集不可用处理，避免同一 tick 内死循环重建。
                     return;
                 }
-                // 缓存中的 LUID 已不存在：置失效标志，回到循环顶部重建并重试一次。
                 CACHE_INVALIDATED.store(true, Ordering::Release);
             }
             QueryOutcome::Unavailable => return,
@@ -177,9 +168,7 @@ pub fn collect_network(hwnd: HWND) {
     }
 }
 
-/// 缓存是否需要重建：接口变更通知置位、尚未建立、或超过低频全量刷新间隔。
-/// 消费失效标志（`swap(false)`）与判定合并：即使本轮重建失败，调用方也会把标志写回。
-fn cache_needs_rebuild() -> bool {
+fn take_cache_rebuild_needed() -> bool {
     let invalidated = CACHE_INVALIDATED.swap(false, Ordering::AcqRel);
     let missing = CANDIDATE_CACHE.with(|cell| cell.borrow().is_none());
     let stale = CACHE_BUILT_AT.with(|built| {
@@ -209,9 +198,6 @@ fn rebuild_cache() -> bool {
     true
 }
 
-/// 由全量枚举行构建缓存条目（纯函数，便于离线单测）：只保留 `is_valid_interface` 且当前 Up
-/// 的行，虚拟网卡偏好位由 `MIB_IF_ROW2` 自带字段（`HardwareInterface` + Alias/Description）
-/// 计算，供每周期 `fill_candidates` 的零候选救回使用。
 fn build_cache_entries(rows: &[MIB_IF_ROW2]) -> Vec<CachedInterface> {
     rows.iter()
         .filter(|row| is_valid_interface(row) && row.OperStatus == IfOperStatusUp)
@@ -220,7 +206,7 @@ fn build_cache_entries(rows: &[MIB_IF_ROW2]) -> Vec<CachedInterface> {
             let luid = unsafe { row.InterfaceLuid.Value };
             CachedInterface {
                 luid,
-                blacklisted: is_virtual_preferred_out(row),
+                virtual_preferred_out: is_virtual_preferred_out(row),
             }
         })
         .collect()
@@ -237,13 +223,9 @@ fn classify_query_error(code: u32) -> QueryOutcome {
     }
 }
 
-/// 本周期对缓存中全部候选 LUID 逐个调用 `GetIfEntry2` 的结果。
 enum QueryOutcome {
-    /// 全部候选查询成功（是否合格/Up 由 `fill_candidates` 逐行重新判定）。
     Complete(Vec<QueriedRow>),
-    /// 有候选 LUID 已不存在：缓存陈旧，调用方重建后重试一次。
     StaleCache,
-    /// API 失败：本周期采集不可用，不得伪装成零流量。
     Unavailable,
 }
 
@@ -263,20 +245,17 @@ fn query_cached_interfaces(cache: &[CachedInterface]) -> QueryOutcome {
         }
         rows.push(QueriedRow {
             row,
-            blacklisted: cached.blacklisted,
+            virtual_preferred_out: cached.virtual_preferred_out,
         });
     }
     QueryOutcome::Complete(rows)
 }
 
-/// 采集成功后的统一收尾：筛选候选 → 独立择一 → 写速率 → 更新断网退避状态。
 fn finish_collection(hwnd: HWND, rows: &[QueriedRow]) {
     let mut current_data = HashMap::with_capacity(16);
     let fell_back = fill_candidates(&mut current_data, rows);
     report_zero_candidate_fallback(fell_back);
 
-    // 首 tick 基线不需要独立标志：历史表为空时 select_winner_interface 对每个 LUID 都取不到
-    // 历史并返回 (0, 0)，同时写入本次数据——"无历史即零速"是被单测钉死的唯一属主。
     let now = Instant::now();
     let (best_speed_down, best_speed_up) = INTERFACE_HISTORY
         .with(|hist| select_winner_interface(&current_data, &mut hist.borrow_mut(), now));
@@ -307,7 +286,6 @@ fn finish_collection(hwnd: HWND, rows: &[QueriedRow]) {
 fn fill_candidates(out: &mut HashMap<u64, (u64, u64)>, rows: &[QueriedRow]) -> bool {
     out.clear();
 
-    // 先收「承重判据 + up」的全体候选；名字黑名单留到第二步才参与。
     let mut eligible: Vec<(u64, u64, u64, bool)> = Vec::with_capacity(rows.len());
     for queried in rows {
         let row = &queried.row;
@@ -316,11 +294,16 @@ fn fill_candidates(out: &mut HashMap<u64, (u64, u64)>, rows: &[QueriedRow]) -> b
         }
         // SAFETY: 系统已初始化的 InterfaceLuid 联合体，只读 Value。
         let luid = unsafe { row.InterfaceLuid.Value };
-        eligible.push((luid, row.InOctets, row.OutOctets, queried.blacklisted));
+        eligible.push((
+            luid,
+            row.InOctets,
+            row.OutOctets,
+            queried.virtual_preferred_out,
+        ));
     }
 
-    for (luid, in_octets, out_octets, blacklisted) in &eligible {
-        if !blacklisted {
+    for (luid, in_octets, out_octets, virtual_preferred_out) in &eligible {
+        if !virtual_preferred_out {
             out.insert(*luid, (*in_octets, *out_octets));
         }
     }
@@ -341,7 +324,6 @@ fn should_log_fallback(previous: bool, current: bool) -> bool {
     current && !previous
 }
 
-/// 按状态切换记录救回日志：进入救回状态记一条，退出时复位以便下次进入再记一条。
 fn report_zero_candidate_fallback(fell_back: bool) {
     FALLBACK_ACTIVE.with(|active| {
         if should_log_fallback(active.get(), fell_back) {
@@ -438,8 +420,6 @@ fn is_valid_interface(row: &MIB_IF_ROW2) -> bool {
     true
 }
 
-/// 固定宽字符字段（`MIB_IF_ROW2.Alias` / `Description`，`[u16; 257]`）转 Rust 字符串：
-/// 取首个 NUL 之前的码元，非合法 UTF-16 以替换字符兜底（仅用于名字偏好匹配）。
 fn wide_field_to_string(field: &[u16]) -> String {
     let len = field.iter().position(|&c| c == 0).unwrap_or(field.len());
     String::from_utf16_lossy(&field[..len])
@@ -485,6 +465,7 @@ fn is_virtual_friendly_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::NetworkManagement::IpHelper::IF_TYPE_SOFTWARE_LOOPBACK;
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusDown;
 
     #[test]
@@ -509,8 +490,6 @@ mod tests {
 
     #[test]
     fn test_is_valid_interface_wwan_accepted() {
-        // 用 crate 常量（而非本文件数组）作输入，删掉白名单里的 WWANPP 即变红：
-        // 蜂窝上网设备此前因白名单只放行 6/71 而恒显示 0 速率。
         for if_type in [IF_TYPE_WWANPP, IF_TYPE_WWANPP2] {
             let row = MIB_IF_ROW2 {
                 Type: if_type,
@@ -524,7 +503,7 @@ mod tests {
     #[test]
     fn test_is_valid_interface_unknown_type_rejected() {
         let row = MIB_IF_ROW2 {
-            Type: 24,
+            Type: IF_TYPE_SOFTWARE_LOOPBACK,
             PhysicalAddressLength: 6,
             ..Default::default()
         };
@@ -533,7 +512,6 @@ mod tests {
 
     #[test]
     fn test_is_valid_interface_zero_mac_rejected() {
-        // PhysicalAddressLength == 0 表示无 MAC 地址，不可用于流量统计。
         let row = MIB_IF_ROW2 {
             Type: IF_TYPE_ETHERNET_CSMACD,
             PhysicalAddressLength: 0,
@@ -544,8 +522,6 @@ mod tests {
 
     #[test]
     fn test_is_valid_interface_filter_layer_rejected() {
-        // NDIS 过滤层（WFP/QoS/虚拟 WiFi 过滤驱动）类型与 MAC 可与底层网卡相同，
-        // 只有 FilterInterface 标志能区分它们；不排除会让候选数被过滤层放大。
         let row = MIB_IF_ROW2 {
             Type: IF_TYPE_IEEE80211,
             PhysicalAddressLength: 6,
@@ -560,8 +536,6 @@ mod tests {
 
     #[test]
     fn test_is_valid_interface_keeps_non_hardware_virtual_adapter() {
-        // Hyper-V / WSL2 / Docker 的 vEthernet 等接口 HardwareInterface=false 但承载真实流量；
-        // 只排除 FilterInterface，不得把 HardwareInterface/ConnectorPresent 当必要条件。
         let row = MIB_IF_ROW2 {
             Type: IF_TYPE_ETHERNET_CSMACD,
             PhysicalAddressLength: 6,
@@ -573,7 +547,6 @@ mod tests {
 
     #[test]
     fn test_virtual_friendly_name_matrix() {
-        // 每个样本只命中其标注的关键字：若删掉任一 contains 判据，对应样本即变红。
         let virtual_cases = [
             ("Virtual Ethernet Device", "virtual"),
             ("VBoxNetLwf", "vbox"),
@@ -612,10 +585,15 @@ mod tests {
 
     #[test]
     fn test_reset_network_baseline_clears_history() {
-        // 非空前置：先写入暂停前的旧基线，否则空历史断言恒成立、
-        // reset 写成空函数也能通过，抓不住生产重置失效的回归。
         INTERFACE_HISTORY.with(|hist| {
-            hist.borrow_mut().insert(100, (10000, 5000, Instant::now()));
+            hist.borrow_mut().insert(
+                100,
+                Sample {
+                    in_octets: 10000,
+                    out_octets: 5000,
+                    sampled_at: Instant::now(),
+                },
+            );
         });
         assert_ne!(sampling_history_len(), 0);
 
@@ -625,14 +603,19 @@ mod tests {
 
     #[test]
     fn test_baseline_reset_first_sample_rebaselines_second_sample_diffs() {
-        // 贯通语义：真历史 → 真重置入口 → 首样本只建基线零速 → 次样本正常差分。
         let t0 = Instant::now();
         INTERFACE_HISTORY.with(|hist| {
-            hist.borrow_mut().insert(100, (10000, 5000, t0));
+            hist.borrow_mut().insert(
+                100,
+                Sample {
+                    in_octets: 10000,
+                    out_octets: 5000,
+                    sampled_at: t0,
+                },
+            );
         });
         reset_network_baseline();
 
-        // 锁屏 1 小时期间的累计流量（+150GB）不得参与差分。
         let t_resume = t0 + std::time::Duration::from_secs(3600);
         let mut current = HashMap::new();
         current.insert(100, (160_000_000_000u64, 35_000_000_000u64));
@@ -640,7 +623,6 @@ mod tests {
             .with(|hist| select_winner_interface(&current, &mut hist.borrow_mut(), t_resume));
         assert_eq!((down, up), (0, 0));
 
-        // 次样本：1s 后小增量应正常差分，而非继续零速。
         let t_next = t_resume + std::time::Duration::from_secs(1);
         let mut resumed = HashMap::new();
         resumed.insert(100, (160_000_001_000u64, 35_000_000_500u64));
@@ -659,7 +641,6 @@ mod tests {
         set_wide_field(&mut hw.Description, "Intel(R) Wi-Fi 6E AX211 160MHz");
         assert!(!is_virtual_preferred_out(&hw), "真实硬件网卡不应被偏好排除");
 
-        // HardwareInterface=false 的虚拟网口：名字再普通也降为偏好，但仍可参与统计（零候选救回）。
         let mut veth = candidate_row(2, IF_TYPE_ETHERNET_CSMACD, true);
         set_wide_field(&mut veth.Alias, "vEthernet (Default Switch)");
         set_wide_field(&mut veth.Description, "Hyper-V Virtual Ethernet Adapter");
@@ -669,13 +650,11 @@ mod tests {
             "非过滤层虚拟网口必须保留候选资格"
         );
 
-        // 自报 HardwareInterface=true 但名字命中虚拟关键字的适配器：仍走偏好（兼容旧黑名单）。
         let mut named = candidate_row(3, IF_TYPE_ETHERNET_CSMACD, true);
         named.InterfaceAndOperStatusFlags._bitfield = HARDWARE_INTERFACE_FLAG;
         set_wide_field(&mut named.Alias, "VPN Client Adapter");
         assert!(is_virtual_preferred_out(&named));
 
-        // 名字启发式本身不误伤普通硬件网卡（去掉 HardwareInterface 因素单独看名字）。
         let mut plain = candidate_row(4, IF_TYPE_ETHERNET_CSMACD, true);
         set_wide_field(&mut plain.Alias, "以太网");
         set_wide_field(&mut plain.Description, "Realtek PCIe GbE Family Controller");
@@ -687,9 +666,6 @@ mod tests {
         )));
     }
 
-    // ===== 候选筛选与零候选救回 =====
-
-    /// 构造一行用于筛选的接口记录：只填筛选与计数用到的字段。
     fn candidate_row(luid: u64, if_type: u32, is_up: bool) -> MIB_IF_ROW2 {
         MIB_IF_ROW2 {
             InterfaceLuid: NET_LUID_LH { Value: luid },
@@ -706,7 +682,6 @@ mod tests {
         }
     }
 
-    /// 写入固定宽字符字段：清空后拷入 UTF-16，余位保持 NUL（与 API 填充形态一致）。
     fn set_wide_field(field: &mut [u16; 257], text: &str) {
         field.fill(0);
         for (slot, unit) in field.iter_mut().zip(text.encode_utf16()) {
@@ -714,19 +689,20 @@ mod tests {
         }
     }
 
-    /// 构造本周期 GetIfEntry2 现取行 + 缓存中的名字黑名单偏好位。
-    fn queried_row(luid: u64, if_type: u32, is_up: bool, blacklisted: bool) -> QueriedRow {
+    fn queried_row(
+        luid: u64,
+        if_type: u32,
+        is_up: bool,
+        virtual_preferred_out: bool,
+    ) -> QueriedRow {
         QueriedRow {
             row: candidate_row(luid, if_type, is_up),
-            blacklisted,
+            virtual_preferred_out,
         }
     }
 
     #[test]
     fn test_all_candidates_blacklisted_falls_back() {
-        // 虚拟化客户机场景：唯一那张网卡的名字必被黑名单命中，其 LUID 因此进黑名单
-        // （此处直接以 LUID 表达 build_virtual_blacklist 的结论，名字判据本身由下面
-        // 这条断言钉住）。没有救回时这里恒为空候选 ⇒ 永久 0 B/s + 断网退避。
         assert!(is_virtual_friendly_name(
             "Microsoft Hyper-V Network Adapter"
         ));
@@ -745,8 +721,6 @@ mod tests {
 
     #[test]
     fn test_partial_blacklist_does_not_fall_back() {
-        // 救回只在「零候选」时生效：还剩一张能过筛的卡时不得把被拉黑的卡放回来，
-        // 否则就从「显示那张卡」退化为「显示另一张卡」。
         let rows = [
             queried_row(100, IF_TYPE_ETHERNET_CSMACD, true, true),
             queried_row(200, IF_TYPE_IEEE80211, true, false),
@@ -761,16 +735,14 @@ mod tests {
 
     #[test]
     fn test_no_up_interface_does_not_fall_back() {
-        // 承重判据自己一张都不放行时救回不得触发：此时恒 0 与断网退避是正确语义，
-        // 救回会把「真的没有可采样接口」掩盖成有数据。
         let mut zero_mac = candidate_row(300, IF_TYPE_ETHERNET_CSMACD, true);
         zero_mac.PhysicalAddressLength = 0;
         let rows = [
-            queried_row(100, 24, true, true), // 类型不在白名单
-            queried_row(200, IF_TYPE_ETHERNET_CSMACD, false, true), // 非 up
+            queried_row(100, IF_TYPE_SOFTWARE_LOOPBACK, true, true),
+            queried_row(200, IF_TYPE_ETHERNET_CSMACD, false, true),
             QueriedRow {
-                row: zero_mac, // 无 MAC
-                blacklisted: true,
+                row: zero_mac,
+                virtual_preferred_out: true,
             },
         ];
         let mut out = HashMap::new();
@@ -783,7 +755,6 @@ mod tests {
 
     #[test]
     fn test_cached_interface_going_down_is_skipped_each_tick() {
-        // 缓存只存身份：即使该 LUID 仍在缓存里，本周期现取的行 OperStatus=Down 时也不得参与择一。
         let down = [queried_row(100, IF_TYPE_IEEE80211, false, false)];
         let mut out = HashMap::new();
         assert!(!fill_candidates(&mut out, &down));
@@ -815,8 +786,11 @@ mod tests {
             vec![2, 3],
             "过滤层与 Down 接口不入缓存，Up 的网卡保留"
         );
-        assert!(!entries[0].blacklisted, "硬件网卡不标记虚拟偏好");
-        assert!(entries[1].blacklisted, "非硬件虚拟网口标记虚拟偏好");
+        assert!(!entries[0].virtual_preferred_out, "硬件网卡不标记虚拟偏好");
+        assert!(
+            entries[1].virtual_preferred_out,
+            "非硬件虚拟网口标记虚拟偏好"
+        );
     }
 
     #[test]
@@ -836,7 +810,6 @@ mod tests {
             "持续处于救回不得每 tick 记"
         );
         assert!(!should_log_fallback(false, false), "常态不记");
-        // 退出救回后再进入是新的状态切换，必须再记一条。
         assert!(should_log_fallback(false, true));
     }
 }

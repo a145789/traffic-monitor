@@ -114,15 +114,11 @@ pub fn ensure_tray_icon(hwnd: HWND) -> bool {
     create_tray_icon(hwnd)
 }
 
-/// 只读观测托盘图标当前绑定的窗口（`#[cfg(test)]` 冒烟测试用，不暴露写入口）。
-/// `Some(hwnd)` ⟺ 图标存在且回调落点是该窗口：重建前后对比它即可验证托盘迁移。
 #[cfg(test)]
 pub(crate) fn tray_owner() -> Option<HWND> {
     TRAY_DATA.with(|t| t.borrow().as_ref().map(|nid| nid.hWnd))
 }
 
-/// 逐项构建菜单，pos 递增、顺序即唯一真源；形状由 menu_shape_matches_command_routes 锁定。
-/// 文本缓冲只需活过同步插入调用：菜单复制持有文本（inserted_menu_text_is_copied 实测锁定）。
 fn build_menu(hmenu: HMENU) {
     let update_in_progress = UPDATE_IN_PROGRESS.load(Ordering::Relaxed);
     let mut pos = 0;
@@ -294,7 +290,6 @@ mod tests {
         DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuItemInfoW,
     };
 
-    /// 两段式取回菜单项文本与状态（GetMenuItemInfoW 协议：先探长度，再备缓冲拷出）。
     fn menu_item(hmenu: HMENU, pos: u32) -> (String, MENU_ITEM_STATE) {
         let mut item = MENUITEMINFOW {
             cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
@@ -384,7 +379,6 @@ mod tests {
         let mut text = to_wide("开机自启 Traffic Monitor lifetime probe");
         let expected = String::from_utf16_lossy(&text[..text.len() - 1]);
         insert_string_item(hmenu, 0, MENU_ID_EXIT, &text, MFS_UNCHECKED.0);
-        // 若菜单引用调用方缓冲，覆写后取回的将是全 X；取回原文即证明复制语义。
         text.fill(u16::from(b'X'));
         assert_eq!(menu_item(hmenu, 0).0, expected);
         drop(text);

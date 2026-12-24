@@ -34,10 +34,6 @@ fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// 严格解析版本元数据文件：必须恰好两行（版本号 + SHA-256），版本号必须为
-/// 纯数字 `major.minor.patch`（含 `-` 后缀一律拒绝），哈希为恰好 64 位 ASCII
-/// 十六进制且不含内部 NUL。
-/// 解析出的哈希统一转为大写，供后续校验比对。
 pub(super) struct ParsedMetadata {
     pub(super) version: String,
     pub(super) hash_hex: String,
@@ -142,8 +138,6 @@ mod tests {
 
     #[test]
     fn test_parse_update_metadata_rejects_bad_version_format() {
-        // 拒绝矩阵已由 test_parse_version_rejects_invalid 完整覆盖，此处只验
-        // "版本错误会让整份 metadata 解析失败"这一层语义，1~2 个输入即够。
         let good = "B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9";
         assert!(parse_update_metadata(&format!("1.2.3-nightly\n{good}")).is_err());
         assert!(parse_update_metadata(&format!("invalid\n{good}")).is_err());

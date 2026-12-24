@@ -7,11 +7,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// 系统睡眠导致暂停。
 pub const SUSPEND_REASON_SYSTEM: u32 = 1 << 0;
-/// 会话锁定导致暂停。
 pub const SUSPEND_REASON_SESSION: u32 = 1 << 1;
-/// 显示器关闭导致暂停。
 pub const SUSPEND_REASON_MONITOR: u32 = 1 << 2;
 
 /// 暂停原因位集；仅当全部原因清除后才恢复采集。
@@ -22,12 +19,10 @@ impl SuspendReasons {
         Self(AtomicU32::new(0))
     }
 
-    /// 是否处于暂停态（任一原因位置位）。
     pub fn is_suspended(&self) -> bool {
         self.0.load(Ordering::Acquire) != 0
     }
 
-    /// 单个原因位是否置位。恢复调度器按原因逐个自证/探测时用；位协议仍只由本类型封装。
     pub fn is_set(&self, reason: u32) -> bool {
         self.0.load(Ordering::Acquire) & reason != 0
     }
@@ -93,10 +88,6 @@ pub static MEM_USAGE: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
 mod tests {
-    //! 暂停原因状态机测试。
-    //!
-    //! 直接构造局部 [`SuspendReasons`] 实例验证真实位协议——测试与生产共用
-    //! 同一实现，不存在镜像漂移问题。
 
     use super::{
         SUSPEND_REASON_MONITOR, SUSPEND_REASON_SESSION, SUSPEND_REASON_SYSTEM, SuspendReasons,
@@ -157,9 +148,6 @@ mod tests {
 
     #[test]
     fn resume_returns_pre_clear_bitset() {
-        // 返回值是「本次调用是否构成恢复边沿」的唯一判据（`suspend::resume_system`
-        // 据此决定要不要付恢复副作用），消费方式恒为 `previous & reason`。两个方向
-        // 都要钉住：本原因位原本在 ⇒ 真边沿；已经不在 ⇒ 假恢复，且位集不得被再动一次。
         let state = SuspendReasons::new();
         state.suspend(SUSPEND_REASON_SESSION | SUSPEND_REASON_MONITOR);
 
@@ -171,8 +159,6 @@ mod tests {
         assert!(!state.is_set(SUSPEND_REASON_SESSION), "本原因位应已清除");
         assert!(state.is_set(SUSPEND_REASON_MONITOR), "其余原因位不得被牵连");
 
-        // 对已清位的原因重复调用：返回值里不再有该位，其余位原样带出（此时位集非空，
-        // 故返回值不是 0——「返回 0」只在其原因位也已清除时成立，见末段）。
         for _ in 0..2 {
             let previous = state.resume(SUSPEND_REASON_SESSION);
             assert_eq!(
@@ -184,7 +170,6 @@ mod tests {
             assert!(state.is_set(SUSPEND_REASON_MONITOR), "重复调用不得改动位集");
         }
 
-        // 位集清空后，对已清位的原因再调用返回 0。
         assert_eq!(state.resume(SUSPEND_REASON_MONITOR), SUSPEND_REASON_MONITOR);
         assert!(!state.is_suspended());
         assert_eq!(state.resume(SUSPEND_REASON_MONITOR), 0);

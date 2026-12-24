@@ -77,7 +77,6 @@ try {
     console.log(`Restoring version: ${baseVersion}`);
     writeFileSync("Cargo.toml", cargoToml);
     writeFileSync("installer.iss", issFile);
-    // 构建成功/失败都走这里，把 Cargo 同步改写的根包版本一并还原。
     if (cargoLock !== null) {
       writeFileSync("Cargo.lock", cargoLock);
     }

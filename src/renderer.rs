@@ -19,8 +19,8 @@ use crate::config::{
 use crate::state::{CPU_USAGE, MEM_USAGE, NET_SPEED_DOWN, NET_SPEED_UP};
 use crate::util::{copy_wide_truncated, diag, dpi_scaled, log_event, reg_read_dword, to_wide};
 
-const ARROW_UP: [u16; 2] = [0x2191, 0];
-const ARROW_DOWN: [u16; 2] = [0x2193, 0];
+const ARROW_UP: [u16; 1] = [0x2191];
+const ARROW_DOWN: [u16; 1] = [0x2193];
 
 const KIB: u64 = 1024;
 const MIB: u64 = KIB * 1024;
@@ -142,12 +142,6 @@ impl DisplayValues {
     }
 }
 
-// ===== 模块私有 RAII 资源守卫 =====
-//
-// 按依赖顺序创建 GDI 对象，任一步失败由局部守卫的 Drop 清理已申请资源。成功路径
-// 通过 `into_raw` 把所有权移交给 `Renderer`，由 `Renderer::drop` 负责“还原默认
-// 对象 → 销毁独占对象 → 释放 DC”的标准释放序。
-
 /// 可由 `OwnedGdi` 统一托管的 GDI 独占句柄。
 ///
 /// 实现约定：`destroy` 必须与句柄的创建 API 配对；`OwnedGdi` 保证只调用一次。
@@ -156,7 +150,6 @@ trait GdiHandle: Copy {
     fn destroy(self);
 }
 
-/// GDI 独占对象守卫：创建失败返回 None；Drop 时销毁；`into_raw` 移交所有权。
 struct OwnedGdi<T: GdiHandle>(T);
 
 impl<T: GdiHandle> OwnedGdi<T> {
@@ -239,8 +232,6 @@ impl GdiHandle for HBRUSH {
 unsafe fn select_or_fail(hdc: HDC, obj: HGDIOBJ) -> Result<HGDIOBJ, ()> {
     // SAFETY: 前提由调用方保证；SelectObject 为同步调用，不保留参数指针。
     let old = unsafe { SelectObject(hdc, obj) };
-    // HGDIOBJ::is_invalid 覆盖 NULL(0) 与 HGDI_ERROR(-1) 两种失败返回
-    // （windows 0.62 Gdi/mod.rs:5410），这是本判别成立的关键前提。
     if old.is_invalid() { Err(()) } else { Ok(old) }
 }
 
@@ -263,8 +254,6 @@ unsafe fn swap_dpi_objects(
     let old_font = match unsafe { select_or_fail(hdc, new_font) } {
         Ok(old) => old,
         Err(()) => {
-            // 回滚：把刚换出的旧位图选回 DC（尚未删除、仍有效），新位图随调用方的
-            // OwnedGdi 守卫删除；DC 回到调用前的状态。
             // SAFETY: old_bitmap 是刚换出、尚未删除的有效对象。
             // 回滚失败等价于本进程不再持有可信 DC 状态（DC 里选中 new_bitmap，而字段仍
             // 指向 old_bitmap——正是本函数要消灭的分叉），故只留痕不掩盖。
@@ -329,20 +318,13 @@ impl Renderer {
         let brush = OwnedGdi::new(unsafe { CreateSolidBrush(COLORREF(COLOR_KEY)) })
             .ok_or("无法创建背景刷子".to_string())?;
 
-        // ── 资源创建至此全部成功；选入仍可能失败（见 `select_or_fail`），故与
-        //    `update_dpi` 共用 `swap_dpi_objects` 的回滚序，失败即整体早退。──
-
-        // 6. 选入位图与字体，备份被替换出的 stock 默认对象（1x1 位图 / 系统字体）。
         // SAFETY: dc.0 为刚创建的有效内存 DC；bitmap.0 / font.0 为刚创建的有效独占对象。
         let (old_bitmap, old_font) =
             match unsafe { swap_dpi_objects(dc.0, bitmap.0.into(), font.0.into()) } {
                 Ok(olds) => olds,
-                // 失败时 DC 已被回滚到 stock 默认对象，两个新对象随各自 OwnedGdi
-                // Drop 删除，DC 仍可安全 DeleteDC。
                 Err(e) => return Err(e.to_string()),
             };
 
-        // 7. 设置背景模式为透明，便于文本绘制与位图 blit 保留透明色键。
         // SAFETY: dc.0 有效。
         unsafe {
             let _ = SetBkMode(dc.0, TRANSPARENT);
@@ -379,12 +361,10 @@ impl Renderer {
         }
     }
 
-    /// 标签段（`CPU:` / `MEM:`）：静态文本，左对齐绘制，两行共用同一右缘（冒号同列）。
-    fn format_label_wide<'a>(buf: &'a mut Vec<u16>, label: &str) -> &'a mut [u16] {
+    fn format_label_wide<'a>(buf: &'a mut Vec<u16>, label: &str) -> &'a [u16] {
         buf.clear();
         buf.extend(label.encode_utf16());
         buf.push(b':' as u16);
-        buf.push(0);
         buf
     }
 
@@ -396,11 +376,10 @@ impl Renderer {
         buf: &'a mut Vec<u16>,
         scratch: &mut String,
         value: u32,
-    ) -> &'a mut [u16] {
+    ) -> &'a [u16] {
         buf.clear();
         push_decimal_wide(buf, scratch, u64::from(value.min(100)));
         buf.push(b'%' as u16);
-        buf.push(0);
         buf
     }
 
@@ -414,7 +393,7 @@ impl Renderer {
         buf: &'a mut Vec<u16>,
         scratch: &mut String,
         bytes_per_sec: u32,
-    ) -> &'a mut [u16] {
+    ) -> &'a [u16] {
         buf.clear();
         let bytes = bytes_per_sec as u64;
         let (value, unit): (u64, &str) = if bytes < KIB {
@@ -429,7 +408,6 @@ impl Renderer {
         };
         push_decimal_wide(buf, scratch, value);
         buf.extend(unit.encode_utf16());
-        buf.push(0);
         buf
     }
 
@@ -445,7 +423,6 @@ impl Renderer {
 
         let layout = self.layout;
 
-        // 填充画布背景为透明色键，并设置文字颜色。
         // SAFETY: self.hdc_mem 为本结构体独占的内存 DC，self.hbrush 为本结构体独占的刷子，
         // 两者在调用期间均存活；rect 在栈上且调用期间有效；FillRect 为同步调用，不保留指针。
         unsafe {
@@ -456,8 +433,6 @@ impl Renderer {
             SetTextColor(self.hdc_mem, self.text_color);
         }
 
-        // 网速列：箭头左对齐，速率从箭头列右边界起右对齐——速率矩形按最宽文本预留，
-        // 任何量级的数字都只在矩形内向左长，碰不到箭头。
         let rc_up_arrow = RECT {
             left: layout.arrow_left,
             top: 0,
@@ -516,8 +491,6 @@ impl Renderer {
             layout.bottom_text_y,
         );
 
-        // CPU/MEM 列：标签从各自实测起点左对齐画到同一个右缘（冒号同列），数值在
-        // 固定宽度字段内右对齐——位数变化只向左长，`%` 永远停在同一列。
         let cpu_label = Self::format_label_wide(&mut self.buf, "CPU");
         let rc_cpu_label = RECT {
             left: layout.cpu_label_left,
@@ -578,7 +551,6 @@ impl Renderer {
             layout.bottom_text_y,
         );
 
-        // 把内存 DC 内容一次性 blit 到目标窗口 DC。
         // SAFETY: hdc 为调用方在本次同步调用期间有效的目标 DC，self.hdc_mem 为本结构体独占的内存 DC；
         // 坐标与尺寸基于 self.width / self.height，与当前选入位图一致；BitBlt 不保留指针。
         let copied = unsafe {
@@ -634,8 +606,6 @@ impl Renderer {
             return false;
         };
 
-        // 4. 新资源均已就绪：两次交换都成功才删除旧对象并提交新状态；任一步失败则回滚已完成
-        //    的交换，保证 DC 状态与 self 记录始终一致（见 swap_dpi_objects）。
         // SAFETY: self.hdc_mem 有效；new_bitmap/new_font 为刚创建的独占对象；
         // swap_dpi_objects 验证了两次交换都成功，故 old_bitmap/old_font 是已脱离 DC 的
         // self.hbitmap/self.hfont，可安全 DeleteObject。
@@ -732,7 +702,6 @@ impl Layout {
         let arrow_width =
             measure_wide(hdc, &ARROW_UP) + (LAYOUT_ARROW_GAP as f64 * scale).round() as i32;
         let speed_width = {
-            // 各档上界喂给格式化器，取其真实文本的最宽形态——文本形态只由格式化器定义。
             let mut speed_buf = Vec::with_capacity(16);
             let mut scratch = String::with_capacity(8);
             SPEED_WIDTH_SAMPLES
@@ -745,8 +714,6 @@ impl Layout {
                 .unwrap_or(0)
         };
 
-        // 单行文本的垂直居中位置取自当前字体的 tmHeight：与旧 DrawTextW 的
-        // DT_VCENTER 算法 `top + (行高 - tmHeight) / 2` 一致（负值向零截断）。
         let mut tm = TEXTMETRICW::default();
         // SAFETY: hdc 有效且已选入目标字体；tm 在栈上，GetTextMetricsW 同步写入。
         unsafe {
@@ -782,17 +749,13 @@ impl Layout {
 /// `x = rect.right - 实测字宽`；`ETO_CLIPPED` 保留按矩形裁剪的语义。
 /// `ExtTextOutW` 不做 `&` 前缀解析，等价于 `DT_NOPREFIX`。
 fn draw_text(hdc: HDC, text: &[u16], rect: &RECT, align: DRAW_TEXT_FORMAT, text_y: i32) {
-    // 与 measure_wide 同一口径截掉尾 NUL：ExtTextOutW 的 c 参数按码元数传入，
-    // 含尾 NUL 会多画一个字符。
-    let len = text.len().saturating_sub(1);
-    let slice = &text[..len];
     let x = if align == DT_RIGHT {
         rect.right - measure_wide(hdc, text)
     } else {
         rect.left
     };
-    // SAFETY: hdc 有效；rect 在栈上且调用期间有效；slice 落在 NUL 结尾的 text 缓冲区内，
-    // 长度不含尾 NUL；ExtTextOutW 为同步调用，不保留指针。
+    // SAFETY: hdc 有效；rect 在栈上且调用期间有效；text 为调用方在本次同步调用期间保持
+    // 有效的 UTF-16 切片，长度与 as_ptr() 所指缓冲区一致；ExtTextOutW 不保留指针。
     unsafe {
         let _ = ExtTextOutW(
             hdc,
@@ -800,8 +763,8 @@ fn draw_text(hdc: HDC, text: &[u16], rect: &RECT, align: DRAW_TEXT_FORMAT, text_
             text_y,
             ETO_CLIPPED,
             Some(rect),
-            PCWSTR(slice.as_ptr()),
-            slice.len() as u32,
+            PCWSTR(text.as_ptr()),
+            text.len() as u32,
             None,
         );
     }
@@ -809,21 +772,19 @@ fn draw_text(hdc: HDC, text: &[u16], rect: &RECT, align: DRAW_TEXT_FORMAT, text_
 
 /// 用 `hdc` 当前选入的字体测量文本宽度（物理像素）。
 ///
-/// `text` 与 `DrawTextW` 的入参同形（NUL 结尾），测量时去掉尾 NUL：与渲染共用同一个
-/// DC 和字体，量出来的就是实际绘制宽度（`Layout` 的全部列边界都以此为准）。
+/// 与渲染共用同一个 DC 和字体，量出来的就是实际绘制宽度（`Layout` 的全部列边界都以此为准）。
 fn measure_wide(hdc: HDC, text: &[u16]) -> i32 {
-    let len = text.len().saturating_sub(1);
     let mut size = SIZE::default();
-    // SAFETY: hdc 有效且已选入被测量的字体；text 为 NUL 结尾的宽串，截掉尾 NUL 后
-    // 仍落在同一缓冲区内；size 在栈上，GetTextExtentPoint32W 不保留指针。
+    // SAFETY: hdc 有效且已选入被测量的字体；text 的指针与长度一致且在同步调用期间有效；
+    // size 在栈上，GetTextExtentPoint32W 不保留指针。
     unsafe {
-        let _ = GetTextExtentPoint32W(hdc, &text[..len], &mut size);
+        let _ = GetTextExtentPoint32W(hdc, text, &mut size);
     }
     size.cx
 }
 
 fn measure_str(hdc: HDC, text: &str) -> i32 {
-    let wide = to_wide(text);
+    let wide: Vec<u16> = text.encode_utf16().collect();
     measure_wide(hdc, &wide)
 }
 
@@ -847,11 +808,6 @@ fn is_system_light_theme() -> bool {
         .unwrap_or(false)
 }
 
-/// 把 `value` 的十进制文本追加到 `buf`（不含尾 NUL），十进制形态由 std 的 `Display`
-/// 唯一产出：格式必须与 `u32`/`u64` 的 `Display` 一致，否则宽度探针与绘制文本会对不上。
-///
-/// `scratch` 是调用方复用的缓冲区，写入失败只可能来自 `fmt::Error`（`String` 不会产生），
-/// 故忽略返回值；`scratch` 在返回前已清空复写，容量随渲染器生命周期摊还。
 fn push_decimal_wide(buf: &mut Vec<u16>, scratch: &mut String, value: u64) {
     scratch.clear();
     let _ = write!(scratch, "{value}");
@@ -864,7 +820,7 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
     fn wide_to_string(wide: &[u16]) -> String {
-        String::from_utf16_lossy(wide.strip_suffix(&[0]).unwrap_or(wide))
+        String::from_utf16_lossy(wide)
     }
 
     #[test]
@@ -888,13 +844,10 @@ mod tests {
             wide_to_string(Renderer::format_speed_wide(&mut buf, &mut scratch, 1024)),
             "1 KB/s"
         );
-        // 档内四舍五入：1.5 KiB/s 进位到 2。
         assert_eq!(
             wide_to_string(Renderer::format_speed_wide(&mut buf, &mut scratch, 1536)),
             "2 KB/s"
         );
-        // 档内上界钳制：1023.9 KB/s 舍入后是 1024，但 1024 已是 MB 档的量级，
-        // 显示成 "1024 KB/s" 会紧接 "1 MB/s" 像倒退；钳到 1023 保持单调。
         assert_eq!(
             wide_to_string(Renderer::format_speed_wide(
                 &mut buf,
@@ -919,7 +872,6 @@ mod tests {
             )),
             "11 MB/s"
         );
-        // 同样钳制在 MB 档：差 1 字节到 1 GiB 时显示 1023 而不是 1024。
         assert_eq!(
             wide_to_string(Renderer::format_speed_wide(
                 &mut buf,
@@ -936,7 +888,6 @@ mod tests {
             )),
             "1 GB/s"
         );
-        // 万兆链路满速（1.25e9 B/s）：没有 GB 档时这里是 4 位数的 "1192 MB/s"。
         assert_eq!(
             wide_to_string(Renderer::format_speed_wide(
                 &mut buf,
@@ -945,7 +896,6 @@ mod tests {
             )),
             "1 GB/s"
         );
-        // u32 上限 = 4 GiB/s - 1 字节，四舍五入后正好 4（不是溢出）。
         assert_eq!(
             wide_to_string(Renderer::format_speed_wide(
                 &mut buf,
@@ -956,7 +906,6 @@ mod tests {
         );
     }
 
-    /// 换档处显示值必须单调：任何速率都不该显示成下一档的量级（`1024 KB/s` / `1024 MB/s`）。
     #[test]
     fn test_speed_display_is_monotonic_across_tiers() {
         let limits = [
@@ -1005,7 +954,6 @@ mod tests {
                 expected
             );
         }
-        // 越界钳制：数值列宽按 `100%` 预留，超出只显示 100%，不裁掉高位数字。
         assert_eq!(
             wide_to_string(Renderer::format_percent_wide(&mut buf, &mut scratch, 101)),
             "100%"
@@ -1083,8 +1031,6 @@ mod tests {
         }
     }
 
-    /// 网速列必须装得下**任何**取值格式化出来的文本（四位数、GB 档、各档上界）。
-    /// 用真实格式化结果复验，不做常量之间的自证。
     #[test]
     fn speed_column_fits_every_tier() {
         let mut samples: Vec<u32> = vec![
@@ -1145,7 +1091,6 @@ mod tests {
 
         renderer.render(target.0);
 
-        // 按列扫描两行的墨迹范围。背景是色键，凡不是色键的像素都算墨迹。
         let row_ink = |y0: i32, y1: i32| -> Option<(i32, i32)> {
             let mut lo = i32::MAX;
             let mut hi = -1;
@@ -1164,7 +1109,6 @@ mod tests {
         let cpu_row = row_ink(0, layout.half_height).expect("CPU 行没有画出任何内容");
         let mem_row = row_ink(layout.half_height, height).expect("MEM 行没有画出任何内容");
 
-        // 左边界：标签必须从各自实测起点开始，不能贴边（贴边说明被裁）。
         assert!(
             mem_row.0 >= layout.mem_label_left,
             "MEM 行墨迹从 x={} 起，早于实测起点 {}",
@@ -1174,7 +1118,6 @@ mod tests {
         assert!(mem_row.0 > 0, "MEM 行贴到了位图左边缘，说明字形被裁");
         assert!(cpu_row.0 > 0, "CPU 行贴到了位图左边缘，说明字形被裁");
 
-        // 标签宽度：墨迹跨度不得明显小于 advance（被裁时跨度会整块变短）。
         let mem_advance = measure_str(renderer.hdc_mem, "MEM:");
         let mem_label_span = mem_row.1.min(layout.label_right) - mem_row.0 + 1;
         assert!(
@@ -1182,21 +1125,16 @@ mod tests {
             "MEM 标签被裁：墨迹跨度 {mem_label_span}px，实测 advance {mem_advance}px"
         );
 
-        // 右边界：网速文本右对齐在 speed_right 上，不得越过位图右侧留白。
         assert!(
             mem_row.1 <= width - 2,
             "MEM 行墨迹到 x={}，越过右侧留白（位图宽 {width}）",
             mem_row.1
         );
 
-        // 收尾：把原选中位图换回，target_bitmap 才能随 OwnedGdi 真正释放。
         // SAFETY: old_bitmap 是本用例换出的原选中对象，仍然有效。
         assert!(!unsafe { SelectObject(target.0, old_bitmap) }.is_invalid());
     }
 
-    /// 百分比右对齐回归：同一帧里个位数（`5%`）与三位数（`100%`）的墨迹右缘必须
-    /// 同列并顶到字段右界，且个位数左缘更靠右。退回左对齐时右缘随位数变化，
-    /// 这些断言都会失败。
     #[test]
     fn percent_values_are_right_aligned() {
         use crate::state::{CPU_USAGE, MEM_USAGE};
@@ -1221,7 +1159,6 @@ mod tests {
 
         renderer.render(target.0);
 
-        // 只扫数值字段窗口内的墨迹：标签在窗口左侧外，箭头在右侧外。
         let value_ink = |y0: i32, y1: i32| -> (i32, i32) {
             let mut lo = i32::MAX;
             let mut hi = -1;
@@ -1264,7 +1201,6 @@ mod tests {
 
     #[test]
     fn test_dpi_swap_rejects_failed_select() {
-        // 以失效 DC 触发交换失败：update_dpi 必须返回 false 且位图尺寸不变。
         let hwnd = unsafe { GetDesktopWindow() };
         let mut renderer = Renderer::new().expect("测试环境 GDI 不可用");
         // 前置自证：用例的 false 必须来自「选入判别」，而不是更早的创建步骤。`Renderer::new`
@@ -1278,7 +1214,6 @@ mod tests {
         );
         let size_before = renderer.bitmap_size();
         let real_dc = renderer.hdc_mem;
-        // 置无效 DC：SelectObject 对无效 hdc 返回 NULL/HGDI_ERROR。
         renderer.hdc_mem = HDC::default();
         let updated = renderer.update_dpi(hwnd);
         let size_after = renderer.bitmap_size();
@@ -1288,8 +1223,6 @@ mod tests {
         assert!(!updated);
         assert_eq!(size_after, size_before);
 
-        // 失败出口的核心不变量：DC 里选中的位图仍与 self 记录一致，不得分叉。
-        // 判别 + 回滚的承重承诺就是这一条，单独断言它而不只看返回值。
         // SAFETY: real_dc 是本测试持有且有效的内存 DC，GetCurrentObject 为查询型调用。
         let selected_bitmap = unsafe { GetCurrentObject(real_dc, OBJ_BITMAP) };
         assert_eq!(selected_bitmap.0, renderer.hbitmap.0);
@@ -1297,22 +1230,16 @@ mod tests {
 
     #[test]
     fn test_dpi_swap_rolls_back_bitmap_when_second_select_fails() {
-        // 直击本 PR 新增的「第二次交换失败 → 回滚」分支：位图换入成功、第二次交换失败，
-        // 必须把旧位图选回 DC，不留半交换状态。
-        // 构造手段：第一个对象给有效位图，第二个给已被 DeleteObject 的失效句柄——
-        // SelectObject 对无效对象返回 NULL/HGDI_ERROR，于是第二次交换失败。
         let dc = OwnedGdi::new(unsafe { CreateCompatibleDC(None) }).expect("测试环境 GDI 不可用");
         let old_bitmap = OwnedGdi::new(unsafe { CreateCompatibleBitmap(dc.0, 1, 1) })
             .expect("测试环境 GDI 不可用");
         let new_bitmap = OwnedGdi::new(unsafe { CreateCompatibleBitmap(dc.0, 4, 4) })
             .expect("测试环境 GDI 不可用");
 
-        // 基线：先把 old_bitmap 换入 DC，本函数须把它换出、再回滚换回。
         // SAFETY: dc.0 有效，old_bitmap 为有效独占对象。
         let stock = unsafe { SelectObject(dc.0, old_bitmap.0.into()) };
         assert!(!stock.is_invalid(), "基线换入应成功");
 
-        // 制造失效句柄：创建后立即删除，得到一个「曾经有效」但已失效的句柄值。
         let dead_raw = OwnedGdi::new(unsafe { CreateCompatibleBitmap(dc.0, 1, 1) })
             .expect("测试环境 GDI 不可用")
             .into_raw();
@@ -1325,19 +1252,14 @@ mod tests {
         let result = unsafe { swap_dpi_objects(dc.0, new_bitmap.0.into(), dead_raw.into()) };
         assert!(result.is_err(), "失效句柄必须让第二次交换失败");
 
-        // 回滚后 DC 仍选中 old_bitmap —— 这正是「DC 状态不得与 self 记录分叉」的具体形态。
         // SAFETY: dc.0 有效，GetCurrentObject 为查询型调用。
         let selected = unsafe { GetCurrentObject(dc.0, OBJ_BITMAP) };
         assert_eq!(selected.0, old_bitmap.0.0);
 
-        // 收尾：把 stock 选回 DC 让 old_bitmap 脱离 DC，OwnedGdi 的 Drop 才删得掉。
         // SAFETY: dc.0 有效；stock 是上面换出的原选中对象，仍然有效。
         assert!(!unsafe { SelectObject(dc.0, stock) }.is_invalid());
     }
 
-    /// 新绘制原语 `draw_text`（`ExtTextOutW`）与旧 `DrawTextW(DT_VCENTER|DT_SINGLELINE|
-    /// DT_NOPREFIX)` 的逐像素等价回归：跨 DPI 字号、各列矩形与代表性文本（标签/百分比/
-    /// 各档网速/箭头）对比整幅位图字节，任何对齐或垂直居中偏差都会变红。
     #[test]
     fn ext_text_out_matches_draw_text_pixels_across_dpi() {
         use windows::Win32::Graphics::Gdi::{
@@ -1487,7 +1409,6 @@ mod tests {
             for sample in samples {
                 wide.clear();
                 wide.extend(sample.encode_utf16());
-                wide.push(0);
                 for (rect, align, text_y) in cases {
                     clear();
                     draw_text(dc.0, &wide, &rect, align, text_y);
@@ -1495,7 +1416,8 @@ mod tests {
 
                     clear();
                     let mut legacy = wide.clone();
-                    let len = legacy.len().saturating_sub(1);
+                    legacy.push(0);
+                    let len = legacy.len() - 1;
                     let mut rc = rect;
                     // SAFETY: dc.0 有效；legacy 缓冲与 rc 在同步调用期间有效。
                     unsafe {

@@ -81,9 +81,6 @@ pub fn suspend_system(hwnd: HWND, reason: u32) {
 pub fn resume_system(hwnd: HWND, reason: u32) {
     let was_suspended = SUSPEND_REASONS.is_suspended();
     let previous = SUSPEND_REASONS.resume(reason);
-    // 位本来没置位 ⇒ 这一轮并没有经历过对应的挂起，不构成恢复边沿：下面的四个副作用
-    // （基线重建、退避复位、定时器同步、强制重绘）一个都不付，判据见
-    // [`should_apply_resume_side_effects`]。
     if !should_apply_resume_side_effects(previous, reason) {
         return;
     }
@@ -94,7 +91,6 @@ pub fn resume_system(hwnd: HWND, reason: u32) {
         reset_network_baseline();
         reset_cpu_baseline();
     }
-    // 恢复即复位网络退避：唤醒/解锁后立即回到快速采样节奏。
     reset_network_backoff();
     resync_monitoring_timers(hwnd);
     force_repaint(hwnd);
@@ -128,7 +124,6 @@ fn is_display_power_setting(setting: &windows::core::GUID) -> bool {
     *setting == GUID_MONITOR_POWER_ON || *setting == GUID_CONSOLE_DISPLAY_STATE
 }
 
-/// WM_POWERBROADCAST 处理：系统休眠/唤醒、显示器开关。
 pub fn handle_power_broadcast(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match wparam.0 as u32 {
         PBT_APMSUSPEND => {
@@ -159,7 +154,6 @@ pub fn handle_power_broadcast(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRE
     LRESULT(0)
 }
 
-/// WM_WTSSESSION_CHANGE 处理：锁屏/解锁。
 pub fn handle_session_change(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     match wparam.0 as u32 {
         WTS_SESSION_LOCK => {
@@ -173,16 +167,10 @@ pub fn handle_session_change(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     LRESULT(0)
 }
 
-/// `SUSPEND_REASON_MONITOR` 位已置位的秒数是否已达到保守超长 TTL。
-/// 纯判定，便于在无 Win32 环境下钉住边界：TTL-1 秒不清位，TTL 秒清位。
 fn monitor_ttl_reached(elapsed_secs: u64) -> bool {
     elapsed_secs >= SUSPEND_MONITOR_TTL_SECS
 }
 
-/// 会话锁探针结果是否明确证明「已解锁」。
-///
-/// `None`（探针不可用）与 `Some(false)`（仍锁屏）都判否：锁屏期间误清位会把省电语义反向
-/// 破坏掉。保守方向由 `== Some(true)` 承载——写成 `!= Some(false)` 即把探针失败当解锁。
 fn session_unlocked_confirmed(probe: Option<bool>) -> bool {
     probe == Some(true)
 }
@@ -283,7 +271,6 @@ struct TimerPlan {
     auto_update: bool,
 }
 
-/// 纯函数决定当前状态下应存在的定时器集合，供状态机测试覆盖暂停/恢复对称性。
 fn timer_plan(suspended: bool, fullscreen: bool, network_backoff: bool) -> TimerPlan {
     if suspended {
         return TimerPlan {
@@ -315,7 +302,6 @@ fn timer_plan(suspended: bool, fullscreen: bool, network_backoff: bool) -> Timer
     }
 }
 
-/// 当前状态下的定时器计划。状态切换的每个入口都在改动状态之后调用它。
 fn current_timer_plan() -> TimerPlan {
     timer_plan(
         is_suspended(),
@@ -324,9 +310,6 @@ fn current_timer_plan() -> TimerPlan {
     )
 }
 
-/// 三个核心监测定时器：全屏检测、网络采样、CPU/内存采样。
-/// 定时器 ID 只经由 [`CoreTimer::timer_id`] 投影一次：补建路径按本类型寻址，缺失集合按
-/// 具名分量寻址，两者之外不存在第三份「ID → 位」映射。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CoreTimer {
     Fullscreen,
@@ -367,7 +350,6 @@ impl MissingTimers {
         !self.fullscreen && !self.network && !self.cpu_mem
     }
 
-    /// 补建失败时把对应分量写回缺失集合。
     fn mark(&mut self, timer: CoreTimer) {
         match timer {
             CoreTimer::Fullscreen => self.fullscreen = true,
@@ -464,7 +446,6 @@ pub fn retry_missing_timers(hwnd: HWND) -> bool {
 pub fn sync_monitoring_timers(hwnd: HWND) -> MissingTimers {
     let plan = current_timer_plan();
 
-    // 先统一移除，再按当前状态重建，避免调用方各自维护不完整的定时器子集。
     // SAFETY: hwnd 是主窗口句柄；移除不存在的定时器只会返回错误，不会破坏状态。
     unsafe {
         KillTimer(Some(hwnd), TIMER_ID_NETWORK).ok();
@@ -555,7 +536,6 @@ pub fn check_fullscreen(hwnd: HWND) {
     let mut rect = RECT::default();
     let _ = unsafe { GetWindowRect(foreground, &mut rect) };
 
-    // 前台窗口所在显示器 vs 任务栏所在显示器，仅同屏全屏才暂停。
     let hmon_fg = unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) };
     let mut mi_fg = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -629,8 +609,6 @@ mod tests {
 
     #[test]
     fn test_immersive_color_longer_name_is_rejected() {
-        // 含尾 NUL 精确匹配：更长的 "ImmersiveColorSetFoo" 必须拒绝。
-        // 若改用无尾 NUL 的 17 元素切片比较，此例会被误判为主题变更。
         let longer: Vec<u16> = "ImmersiveColorSetFoo\0".encode_utf16().collect();
         // SAFETY: longer 在栈上，指针在调用期间有效。
         let result = unsafe { is_immersive_color_set(LPARAM(longer.as_ptr() as isize)) };
@@ -664,13 +642,9 @@ mod tests {
 
     #[test]
     fn test_resume_side_effects_only_on_reason_edge() {
-        // 位未置位 ⇒ 假恢复，必须一个副作用都不付（双订阅点亮、无前驱的
-        // PBT_APMRESUMEAUTOMATIC、无锁屏的解锁消息都走这条路）。
         assert!(!should_apply_resume_side_effects(0, SUSPEND_REASON_MONITOR));
         assert!(!should_apply_resume_side_effects(0, SUSPEND_REASON_SYSTEM));
 
-        // 只置了别的原因位：本次原因同样是假恢复，早退（否则会把另一个原因的
-        // 挂起态连带做一次定时器重同步与重绘）。
         assert!(!should_apply_resume_side_effects(
             SUSPEND_REASON_SESSION,
             SUSPEND_REASON_MONITOR
@@ -680,8 +654,6 @@ mod tests {
             SUSPEND_REASON_SESSION
         ));
 
-        // 本原因位原本在 ⇒ 真边沿，副作用照付；还有别的原因位并不意味着不是边沿
-        // （是否重建基线由 `should_rebuild_baseline` 另判）。
         assert!(should_apply_resume_side_effects(
             SUSPEND_REASON_MONITOR,
             SUSPEND_REASON_MONITOR
@@ -742,7 +714,6 @@ mod tests {
 
     #[test]
     fn test_session_unlocked_confirmed_requires_explicit_unlock() {
-        // 探针不可用（None）必须判否：锁屏期间误清位会把省电语义反向破坏掉。
         assert!(!session_unlocked_confirmed(None));
         assert!(!session_unlocked_confirmed(Some(false)));
         assert!(session_unlocked_confirmed(Some(true)));
@@ -750,14 +721,12 @@ mod tests {
 
     #[test]
     fn test_monitor_ttl_reached_boundary() {
-        // TTL 是唯一判据，未到 TTL 必须保持位不变。
         assert!(!monitor_ttl_reached(SUSPEND_MONITOR_TTL_SECS - 1));
         assert!(monitor_ttl_reached(SUSPEND_MONITOR_TTL_SECS));
     }
 
     #[test]
     fn test_missing_timer_plan_only_covers_wanted_and_missing() {
-        // 空缺失集合 ⇒ 空清单，补建路径因此不会调用任何 set_coalescable_timer。
         assert!(
             missing_timer_plan(&timer_plan(false, false, false), MissingTimers::EMPTY).is_empty()
         );
@@ -768,10 +737,8 @@ mod tests {
             cpu_mem: true,
         };
 
-        // 计划不要求的缺失项视为已解决：挂起态定时器集合全空，绝不允许补回来。
         assert!(missing_timer_plan(&timer_plan(true, false, false), all_missing).is_empty());
 
-        // 正常态只补缺失项，网络间隔随退避状态取值。
         assert_eq!(
             missing_timer_plan(
                 &timer_plan(false, false, true),
@@ -783,7 +750,6 @@ mod tests {
             vec![(CoreTimer::Network, TIMER_INTERVAL_NETWORK_BACKOFF)]
         );
 
-        // 全屏态只有全屏检测定时器要求存在，其余缺失项被计划过滤掉。
         assert_eq!(
             missing_timer_plan(&timer_plan(false, true, false), all_missing),
             vec![(CoreTimer::Fullscreen, TIMER_INTERVAL_FULLSCREEN)]
@@ -792,9 +758,6 @@ mod tests {
 
     #[test]
     fn test_missing_timers_components_round_trip() {
-        // 位掩码换成具名分量后，两个方向各由一处代码承载，都要钉住：`mark` 的 match
-        // 错配会让补建失败的定时器被当成已补齐、从此不再重试；`is_empty` 漏判任一分量
-        // 则让启动尾段（`main.rs`）把「仍有定时器没建起来」误报成就位。
         let fullscreen = MissingTimers {
             fullscreen: true,
             ..MissingTimers::EMPTY
