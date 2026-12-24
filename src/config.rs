@@ -1,7 +1,5 @@
 //! 编译期常量：窗口尺寸、颜色、定时器 ID/间隔、自定义消息号、菜单 ID 等。
 //! 运行时可变状态见 `state.rs`。
-//! 含尾 `\0` 的字符串常量可直接 `encode_utf16().collect()` 交给 Win32；业务侧动态字符串
-//! 请用 `util::to_wide`。
 
 use windows::Win32::UI::WindowsAndMessaging::WM_USER;
 
@@ -16,15 +14,12 @@ pub const DEV_BUILD: bool = option_env!("TRAFFIC_MONITOR_DEV_BUILD").is_some();
 
 pub const APP_NAME: &str = "TrafficMonitor";
 pub const APP_TITLE: &str = "Traffic Monitor";
-pub const WINDOW_CLASS: &str = "TrafficMonitorWnd\0";
-pub const WINDOW_TITLE: &str = "Traffic Monitor\0";
-/// 隐藏看门狗窗口类名：永不嵌入任务栏的顶层窗口，
-/// 是唯一能可靠接收 TaskbarCreated 广播并触发主窗口重建的常驻接收者。
-pub const WATCHDOG_CLASS: &str = "TrafficMonitorWatchdog\0";
-pub const MUTEX_NAME: &str = "TrafficMonitor_Mutex_Instance\0";
+pub const WINDOW_CLASS: &str = "TrafficMonitorWnd";
+pub const WATCHDOG_CLASS: &str = "TrafficMonitorWatchdog";
+pub const MUTEX_NAME: &str = "TrafficMonitor_Mutex_Instance";
 /// 更新子进程专用互斥量名：同一会话内只允许一个 `--check-update` 子进程，后来者输出
 /// `BUSY` 协议行并静默退出。不带 `Global\` 前缀即会话级；跨会话并发的残留由缓存文件锁兜底。
-pub const UPDATE_MUTEX_NAME: &str = "TrafficMonitor_Mutex_Update\0";
+pub const UPDATE_MUTEX_NAME: &str = "TrafficMonitor_Mutex_Update";
 /// 父身份绑定参数（父进程 PID 与其创建时刻 FILETIME 的十进制值）。
 /// 只传 PID 不足以承载：PID 会被复用，子进程拿不到原始创建时刻就无法判断 `OpenProcess`
 /// 打开的是不是自己的父进程。
@@ -77,9 +72,6 @@ pub const LAYOUT_ARROW_GAP: i32 = 1;
 pub const WM_USER_NETWORK_DISCONNECTED: u32 = WM_USER + 3;
 pub const WM_USER_NETWORK_RECONNECTED: u32 = WM_USER + 4;
 pub const WM_USER_UPDATE_ACTION: u32 = WM_USER + 5;
-/// 请求主进程退出（`--quit` 的对外入口，投递给看门狗窗口）。
-/// 主窗口嵌入任务栏后是跨进程子窗口，`FindWindowW` 检索不到它；看门狗是唯一
-/// 全生命周期不重建的顶层窗口，退出请求必须以它为落点。
 pub const WM_USER_QUIT_REQUEST: u32 = WM_USER + 6;
 pub const WM_APP_TRAY: u32 = WM_USER + 100;
 
@@ -87,24 +79,15 @@ pub const TIMER_ID_NETWORK: usize = 1;
 pub const TIMER_ID_CPU_MEM: usize = 2;
 pub const TIMER_ID_FULLSCREEN: usize = 3;
 pub const TIMER_ID_AUTO_UPDATE: usize = 4;
-/// 主窗口重建失败后的重试定时器，挂在看门狗窗口上（见 `recovery::arm_rebuild_retry`）。
 pub const TIMER_ID_REBUILD_RETRY: usize = 5;
-/// 看门狗上的恢复调度 tick（见 `recovery::recovery_tick`）。
-/// 刻意不进 `timer_plan`：挂起态与全屏态的监测定时器集合必须保持全空，而恢复调度在任何
-/// 状态下都必须存在——看门狗永不参与挂起、永不重建，其定时器不会随状态切换被清掉。
 pub const TIMER_ID_RECOVERY: usize = 6;
 pub const TIMER_ID_INIT_TRIM: usize = 99;
 
 pub const TIMER_INTERVAL_NETWORK: u32 = 1000;
 pub const TIMER_INTERVAL_NETWORK_BACKOFF: u32 = 15000;
 pub const TIMER_INTERVAL_FULLSCREEN: u32 = 2000;
-/// 主窗口重建重试的首次间隔与上限（毫秒）：每次失败后翻倍至上限。
-/// `TaskbarCreated` 每次任务栏创建只广播一次，重建失败后不重试等于永久失去主窗口。
 pub const TIMER_INTERVAL_REBUILD_RETRY_MIN: u32 = 1000;
 pub const TIMER_INTERVAL_REBUILD_RETRY_MAX: u32 = 60000;
-/// 恢复调度 tick 的基础间隔与失败退避上限（毫秒）：一轮恢复动作全部成功即回到
-/// 基础间隔，出现失败则翻倍至上限。恢复动作本身幂等，周期只为最终收敛服务；
-/// 「失败即立刻重试」会把持续单点失败放大成高频轮询。
 pub const TIMER_INTERVAL_RECOVERY: u32 = 60 * 1000;
 pub const TIMER_INTERVAL_RECOVERY_MAX: u32 = 10 * 60 * 1000;
 pub const TIMER_INTERVAL_INIT_TRIM: u32 = 10000;
@@ -150,7 +133,7 @@ pub const UPDATE_WORKER_STACK_BYTES: usize = 256 * 1024;
 /// 同一对常量亦被 `--quit` 的 `quit_existing_instance`（等看门狗窗口消失）与
 /// `wait_main_instance_appear`（等互斥量**出现**）共用：三处都是「等一个进程状态到位、上限
 /// 5 秒」，仅探针不同。`installer.iss` 的 `GracefulWaitTimeoutMs` 与此同量级，须同步调整。
-pub const MAIN_EXIT_WAIT_TIMEOUT_MS: u64 = 5000;
+pub const MAIN_EXIT_WAIT_TIMEOUT_MS: u32 = 5000;
 pub const MAIN_EXIT_POLL_INTERVAL_MS: u64 = 50;
 
 /// 安装器收场后等待「组件实例已经在跑」的上限（毫秒）；轮询间隔复用
@@ -201,8 +184,6 @@ pub const COLOR_DARK_TEXT: u32 = 0x00282828;
 pub const COLOR_LIGHT_TEXT: u32 = 0x00FFFFFF;
 
 pub const FONT_BASE_SIZE: i32 = 13;
-/// GDI 逻辑字体面名（`LOGFONTW.lfFaceName` 来源，调用方经 `util::to_wide` 转宽串）。
-/// 字重与品质见 `FONT_WEIGHT_NORMAL`；品质具名常量由 `windows` crate 提供，避免裸数字构造。
 pub const FONT_FACE_NAME: &str = "Segoe UI";
 pub const FONT_WEIGHT_NORMAL: i32 = 400;
 

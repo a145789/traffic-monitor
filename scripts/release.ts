@@ -8,14 +8,12 @@ if (!newVersion) {
   process.exit(1);
 }
 
-// Validate semver format
 const semverRegex = /^\d+\.\d+\.\d+$/;
 if (!semverRegex.test(newVersion)) {
   console.error(`Error: Invalid version format "${newVersion}". Expected semver format: x.y.z`);
   process.exit(1);
 }
 
-// Check current branch
 console.log("Checking current branch...");
 const currentBranch = execSync("git rev-parse --abbrev-ref HEAD", { encoding: "utf-8" }).trim();
 if (currentBranch !== "main") {
@@ -39,7 +37,6 @@ if (ahead !== "0" || behind !== "0") {
   process.exit(1);
 }
 
-// Check git status
 console.log("Checking git status...");
 const gitStatus = execSync("git status --porcelain", { encoding: "utf-8" }).trim();
 if (gitStatus) {
@@ -48,7 +45,6 @@ if (gitStatus) {
   process.exit(1);
 }
 
-// Check version is greater than current
 console.log("Checking version increment...");
 const currentVersion = readFileSync("Cargo.toml", "utf-8").match(/^version\s*=\s*"(\d+\.\d+\.\d+)"/m)?.[1];
 if (!currentVersion) {
@@ -62,7 +58,6 @@ if (newMajor < curMajor || (newMajor === curMajor && newMinor < curMinor) || (ne
   process.exit(1);
 }
 
-// Check tag does not exist
 console.log("Checking tag does not exist...");
 try {
   execSync(`git rev-parse v${newVersion}`, { encoding: "utf-8", stdio: "pipe" });
@@ -72,7 +67,6 @@ try {
   // Tag does not exist, good to proceed
 }
 
-// 三方一致校验：目标标签（须不存在）、Cargo.toml、installer.iss 任一不一致即退出，且必须在改版本之前。
 console.log("Checking version consistency...");
 const issVersion = readFileSync("installer.iss", "utf-8").match(/^AppVersion=(.+)$/m)?.[1]?.trim();
 if (!issVersion) {
@@ -86,35 +80,28 @@ if (issVersion !== currentVersion) {
 
 // 门禁必须全部在改版本之前执行：改写 Cargo.toml 版本后锁文件即过期，任何 --locked 命令必败。
 // 此时锁与基线天然一致，--locked 恰好验证“发版前基线是绿的”这一本意。
-// Run clippy to catch common mistakes
 console.log("Running clippy...");
 execSync("cargo clippy --all-targets --locked -- -D warnings", { stdio: "inherit" });
 
-// Run tests
 console.log("Running tests...");
 execSync("cargo test --locked", { stdio: "inherit" });
 
-// Check formatting
 console.log("Checking formatting...");
 execSync("cargo fmt -- --check", { stdio: "inherit" });
 
-// Build release to verify baseline compiles
 console.log("Building release (pre-guard)...");
 execSync("cargo build --release --locked", { stdio: "inherit" });
 
-// Update Cargo.toml
 console.log(`Updating Cargo.toml to ${newVersion}...`);
 let cargo = readFileSync("Cargo.toml", "utf-8");
 cargo = cargo.replace(/^version\s*=\s*".*"/m, `version = "${newVersion}"`);
 writeFileSync("Cargo.toml", cargo);
 
-// Update installer.iss
 console.log(`Updating installer.iss to ${newVersion}...`);
 let iss = readFileSync("installer.iss", "utf-8");
 iss = iss.replace(/^AppVersion=.*/m, `AppVersion=${newVersion}`);
 writeFileSync("installer.iss", iss);
 
-// Update Cargo.lock to reflect the new version
 console.log("Updating Cargo.lock...");
 execSync("cargo update --workspace", { stdio: "inherit" });
 
@@ -122,20 +109,16 @@ execSync("cargo update --workspace", { stdio: "inherit" });
 // 此处只重跑 build、不重跑 test：`cargo update -w/--workspace` 只更新工作区包
 // （本次即根包版本元数据同步），第三方版本保持 pin，前置 test 结论依然有效；
 // 即使锁移动了第三方代码，release 工作流也会在 tag 提交上跑全量测试兜底。
-// （是否同时补 cargo test 的取舍见 PR 描述。）
 console.log("Verifying post-lock build...");
 execSync("cargo build --release --locked", { stdio: "inherit" });
 
-// Git commit
 console.log("Creating git commit...");
 execSync("git add Cargo.toml installer.iss Cargo.lock", { stdio: "inherit" });
 execFileSync("git", ["commit", "-m", `release: v${newVersion}`], { stdio: "inherit" });
 
-// Create tag
 console.log(`Creating tag v${newVersion}...`);
 execFileSync("git", ["tag", `v${newVersion}`], { stdio: "inherit" });
 
-// Git push commit and tag
 // 单条命令一次推出本次分支与目标标签，不把本地其他无关标签推出。
 // 若此步失败，不要重跑脚本（版本已改写会撞增量检查），按下方指引手工续推。
 console.log("Pushing commit and tag to remote...");

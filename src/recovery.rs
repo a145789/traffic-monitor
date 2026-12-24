@@ -87,7 +87,6 @@ pub(crate) fn arm_rebuild_retry(watchdog: HWND) {
     }
 }
 
-/// 结束重建重试：复位退避档位并移除定时器。
 pub(crate) fn disarm_rebuild_retry(watchdog: HWND) {
     REBUILD_RETRY_INTERVAL_MS.with(|c| c.set(0));
     // SAFETY: watchdog 是看门狗窗口句柄，与调用方同属 UI 线程；KillTimer 对不存在的
@@ -102,11 +101,8 @@ pub(crate) fn disarm_rebuild_retry(watchdog: HWND) {
 /// 日志 / 未武装且已记过首条」这三档，计数值本身没有任何读者。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecoveryArm {
-    /// 已武装：`SetTimer` 成功，周期 tick 由 OS 投递。
     Armed,
-    /// 未武装，且这条失败序列还没记过日志：下次重新武装失败要留痕。
     DisarmedUnlogged,
-    /// 未武装，且这条失败序列已记过首条日志：后续重试静默。
     DisarmedLogged,
 }
 
@@ -135,15 +131,12 @@ fn set_recovery_interval(watchdog: HWND, interval: u32) {
     let armed = unsafe { SetTimer(Some(watchdog), TIMER_ID_RECOVERY, interval, None) != 0 };
     let (next, first_failure) = arm_attempt_outcome(RECOVERY_ARM.with(|c| c.get()), armed);
     RECOVERY_ARM.with(|c| c.set(next));
-    // 只在失败序列首次留痕：`ensure_recovery_timer` 会在每个周期 tick 上重试，
-    // 持续失败不得把日志刷成噪声。
     if first_failure {
         diag!("恢复调度定时器({TIMER_ID_RECOVERY}) 创建失败，将在下个周期 tick 重试");
         log_event!("恢复调度定时器({TIMER_ID_RECOVERY}) 创建失败，将在下个周期 tick 重试");
     }
 }
 
-/// 首次武装恢复调度 tick（启动路径）。
 pub(crate) fn arm_recovery_timer(watchdog: HWND) {
     set_recovery_interval(watchdog, TIMER_INTERVAL_RECOVERY);
 }
@@ -238,7 +231,6 @@ struct CapabilityRearm {
 }
 
 impl CapabilityRearm {
-    /// 本轮两项都已就位或补做成功。
     fn all_ok(&self) -> bool {
         self.tray && self.session
     }
@@ -257,10 +249,6 @@ fn rearm_tray_and_session_capabilities(hwnd: HWND) -> CapabilityRearm {
     }
 }
 
-/// 记录本轮 DPI 事务失败：同一原因只记首条，原因变化才再记一条。
-/// 脏位期间探针每 1 s 重试一次，持续失败必须保持静默——与 `window::report_reembed_failure`
-/// 同一套「失败序列去重」纪律；每轮一条会把日志刷成噪声并高频触发环形截断。日志在状态
-/// 提交后写，保证「写日志失败」不会反过来影响去重状态。
 fn report_dpi_failure(reason: &str) {
     if report_failure_once(&LAST_DPI_FAILURE, reason) {
         diag!("DPI 恢复: {reason}");
@@ -268,8 +256,6 @@ fn report_dpi_failure(reason: &str) {
     }
 }
 
-/// 清空上次 DPI 失败原因（事务成功）。与 [`report_dpi_failure`] 共用同一份状态，
-/// 这是「恢复后再失败仍要记一条」的前提。
 fn clear_dpi_failure() {
     clear_failure(&LAST_DPI_FAILURE);
 }
@@ -337,29 +323,23 @@ pub(crate) fn recover_dpi(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! 恢复能力表的语义测试：只覆盖不依赖真 Explorer 的补做失败路径与真值源纪律，
-    //! 不创建真实窗口（真窗口路径见 `src/smoke.rs`）。
 
     use super::{RecoveryArm, arm_attempt_outcome, rearm_tray_and_session_capabilities};
 
     #[test]
     fn arm_attempt_outcome_logs_first_failure_of_each_sequence_only() {
-        // 启动后的首次失败：留痕并进入「已记过」。
         assert_eq!(
             arm_attempt_outcome(RecoveryArm::DisarmedUnlogged, false),
             (RecoveryArm::DisarmedLogged, true)
         );
-        // 同一失败序列的后续重试：静默（否则周期 tick 会把日志刷成噪声）。
         assert_eq!(
             arm_attempt_outcome(RecoveryArm::DisarmedLogged, false),
             (RecoveryArm::DisarmedLogged, false)
         );
-        // 已武装的 tick 重新武装失败：旧实现的计数从 0 起算，此时同样要留痕。
         assert_eq!(
             arm_attempt_outcome(RecoveryArm::Armed, false),
             (RecoveryArm::DisarmedLogged, true)
         );
-        // 成功即回到已武装，并重置「记过日志」这一档，下次故障重新留痕。
         assert_eq!(
             arm_attempt_outcome(RecoveryArm::DisarmedLogged, true),
             (RecoveryArm::Armed, false)
@@ -368,9 +348,6 @@ mod tests {
 
     #[test]
     fn dpi_failure_reason_dedupes_and_resets() {
-        // 脏位期间周期探针每 1 s 重试一次，同一原因连续出现只记首条、原因变化才再记
-        // 一条；恢复成功后必须清空，否则「恢复 → 再失败」的第二次故障会被误判为重复
-        // 而完全静默（与 `window::report_reembed_failure` 同一契约）。
         super::clear_dpi_failure();
         assert_eq!(super::LAST_DPI_FAILURE.with(|c| c.borrow().clone()), None);
 
@@ -380,14 +357,12 @@ mod tests {
             Some("提交窗口几何失败: 找不到 Shell_TrayWnd".to_string())
         );
 
-        // 同一原因重复上报：状态保持不变（去重门生效的直接可观测面）。
         super::report_dpi_failure("提交窗口几何失败: 找不到 Shell_TrayWnd");
         assert_eq!(
             super::LAST_DPI_FAILURE.with(|c| c.borrow().clone()),
             Some("提交窗口几何失败: 找不到 Shell_TrayWnd".to_string())
         );
 
-        // 原因变化：必须更新为最新原因，否则日志会停在第一次的现场。
         super::report_dpi_failure("重建位图/字体失败，保持脏位等待下一轮");
         assert_eq!(
             super::LAST_DPI_FAILURE.with(|c| c.borrow().clone()),
@@ -402,7 +377,6 @@ mod tests {
     fn test_recovery_rearms_tray_and_session() {
         use windows::Win32::Foundation::HWND;
 
-        // 清空两个真值源：模拟「一次性注册失败、此后除 Explorer 重建外无人重试」。
         crate::tray::remove_tray_icon();
         crate::power::unregister_session_notification();
 
@@ -425,8 +399,6 @@ mod tests {
             "任一项补做失败都不得报告为全部就位: {rearmed:?}"
         );
 
-        // 补做失败不得写入真值源（沿用「注册成功才记位」的纪律），否则下个周期会
-        // 误判能力已就位而不再补做。
         assert_eq!(
             crate::tray::tray_owner(),
             None,
@@ -438,10 +410,6 @@ mod tests {
             "补注册失败后 SESSION_NOTIFY_HWND 必须保持为空"
         );
 
-        // 已就位（句柄非空）即无需补做，也不得改写句柄：值域是 HWND 的能力一旦
-        // 出现「两次注册、一次注销」就会留下悬空注册。预置句柄用
-        // `power::store_session_notify_raw`（与 `AtomicHwnd::store_raw` 同手法，
-        // 仅在测试构建里存在）。
         crate::power::store_session_notify_raw(bogus);
         let rearmed = rearm_tray_and_session_capabilities(bogus);
         assert!(

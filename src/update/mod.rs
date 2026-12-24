@@ -130,10 +130,6 @@ pub fn start_auto_check() {
     spawn_update_worker(false);
 }
 
-/// 手动检查（托盘菜单）。
-///
-/// 不接受 HWND：更新交接消息的落点是看门狗窗口（见 `post_update_action_to_watchdog`），
-/// 它全生命周期不重建；主窗口句柄会在 Explorer 重启时失效，快照它必然丢消息。
 pub fn start_manual_check() {
     // 更新相关提示必须全部由短生命周期子进程显示，避免 MessageBox/IME DLL
     // 因重复点击进入常驻主进程；已有检查运行时直接忽略本次点击。
@@ -144,9 +140,6 @@ pub fn start_manual_check() {
     spawn_update_worker(true);
 }
 
-/// spawn 更新工作线程；spawn 失败时复位进行中标志。
-/// 仅负责线程创建与失败复位；自动检查的两道前置门（开关、冷却）保留在
-/// `start_auto_check` 内，占坑与门序不因本函数改变。
 fn spawn_update_worker(is_manual: bool) {
     if std::thread::Builder::new()
         .stack_size(UPDATE_WORKER_STACK_BYTES)
@@ -159,16 +152,11 @@ fn spawn_update_worker(is_manual: bool) {
     }
 }
 
-// 编译期契约：错误冷却不得长于正常冷却，否则「失败后重试」反而比「成功后等待」更久，
-// 重试语义被反转。deadline 模型下它不再是 panic 防线（本模块已无任何 Instant 回推）。
-const _: () = assert!(AUTO_CHECK_ERROR_COOLDOWN_SECS <= AUTO_CHECK_COOLDOWN_SECS);
+const _: () = assert!(
+    AUTO_CHECK_ERROR_COOLDOWN_SECS <= AUTO_CHECK_COOLDOWN_SECS,
+    "错误冷却不得长于正常冷却"
+);
 
-/// 由「当前时刻 + 冷却时长」算出下次可检查时刻。
-///
-/// 一律只做加法（本仓的「禁止 Instant 回推」约束标记见 `collector::rate` 模块头）：
-/// Windows 上 `Instant` 以 QPC 为原点、QPC 自系统启动计数，而 `Instant - Duration` 在结果
-/// 不可表示时不是饱和而是 panic；release 是 `panic = "abort"`，会让整个常驻进程静默消失。
-/// deadline 模型从结构上消除了这条路径，无需 `checked_sub` 与兜底魔法数。
 fn next_check_deadline(now: Instant, is_error: bool) -> Instant {
     let cooldown_secs = if is_error {
         AUTO_CHECK_ERROR_COOLDOWN_SECS
@@ -193,8 +181,6 @@ fn update_check_worker(is_manual: bool) {
 
     if !is_manual {
         let mut next = NEXT_CHECK_TIME.lock().unwrap();
-        // 成功与失败都在检查完成后写入：deadline 一律从此刻起算。
-        // BUSY 不是一次成功检查（见 should_use_error_cooldown），不得写成正常冷却。
         *next = Some(next_check_deadline(
             Instant::now(),
             should_use_error_cooldown(outcome.is_error, outcome.busy),
@@ -228,7 +214,6 @@ enum CheckResult {
 }
 
 fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
-    // 元数据抓取前的第一次 R1 检查：父进程若已消失，后面每一步都是无人要的动作。
     if ctx.abandoned() {
         log_event!("父进程已退出且用户未确认安装，放弃本次更新检查");
         return CheckResult::Abandoned;
@@ -240,10 +225,7 @@ fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
     // 保证的是：抓取之间不再发起无人要的重试（见下面的重试前复判）。
     let mut response = fetch_url(GITHUB_HOST, VERSION_PATH, VERSION_METADATA_MAX_BYTES);
     if response.is_err() {
-        // 失败时增加 1 次重试，并等待片刻防止抖动
         std::thread::sleep(Duration::from_millis(UPDATE_FETCH_RETRY_DELAY_MS));
-        // 复判 R1：这 500ms 的等待里父进程可能已退出，规则要求父已消失就不再发起任何
-        // 网络动作——不能因为「已经决定要重试」而把一个无人要的请求发出去。
         if ctx.abandoned() {
             log_event!("父进程已退出且用户未确认安装，放弃本次更新检查");
             return CheckResult::Abandoned;
@@ -296,8 +278,6 @@ fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
         return CheckResult::Abandoned;
     }
 
-    // 缓存复用：先加锁再对锁定句柄哈希（见 verify_installer_with_retry），
-    // 同一句柄验证与持有，不按路径另开文件。缺失/不匹配落到重下，瞬态占用等它自愈。
     if let Some(verified) =
         verify_installer_with_retry(temp_path.clone(), &latest_version, &expected_hash_hex)
     {
@@ -306,8 +286,6 @@ fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
 
     let still_wanted = || !ctx.abandoned();
 
-    // 主源下载失败才回落代理；校验/锁定等本地失败直接返回，不多下整包。
-    // 流式写入全程不经过整包 Vec（见 fetch_verified_installer）。
     match fetch_verified_installer(
         &temp_path,
         GITHUB_HOST,
@@ -333,13 +311,11 @@ fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
                     Err(FetchFileError::Download(pe)) => {
                         proxy_errors.push(format!("{host}: {pe}"));
                     }
-                    // 主源下载已失败，代理本地失败：两段都报出，不只报后者。
                     Err(FetchFileError::Local(pe)) => {
                         return CheckResult::Error(format!(
                             "主源失败({e}), 代理源失败({host}: {pe})"
                         ));
                     }
-                    // 各段都只在父进程消失时取消：静默放弃，不报「代理源失败」的假错误。
                     Err(FetchFileError::Cancelled) => return CheckResult::Abandoned,
                 }
             }
@@ -349,7 +325,6 @@ fn do_update_check(is_manual: bool, ctx: &UpdateContext) -> CheckResult {
             ))
         }
         Err(FetchFileError::Local(e)) => CheckResult::Error(e),
-        // 取消不是失败：不再回落代理、不再重试。
         Err(FetchFileError::Cancelled) => CheckResult::Abandoned,
     }
 }
@@ -370,7 +345,6 @@ pub fn subprocess_main(is_manual: bool, parent_pid: Option<u32>, parent_start: O
     let result = do_update_check(is_manual, &ctx);
     let is_error = matches!(result, CheckResult::Error(_));
     match complete_update_interaction(result, is_manual, &mut ctx) {
-        // EXIT_MAIN 已在启动安装器之前输出完毕；其余路径统一以 DONE 收尾。
         SubprocessEnd::Done => {
             if let Err(e) = emit_protocol_line("DONE") {
                 // 无人在等这条行（父进程要么已收尾，要么已消失）：只留日志。
@@ -450,8 +424,7 @@ pub fn install_handoff_main(
         if !probe.is_bound() {
             // `Unbound`（无身份可查）与 `Gone`（已退出）都走到这里：无需等待，文案不宣称是哪一种。
             log_event!("安装交接: 协调者不在或不可查，不等待，直接移交安装器");
-        } else if probe.wait_for_exit(MAIN_EXIT_WAIT_TIMEOUT_MS as u32) {
-            // 该常量编译期为 5000，远小于 u32 上限，收窄无损。
+        } else if probe.wait_for_exit(MAIN_EXIT_WAIT_TIMEOUT_MS) {
             log_event!("安装交接: 协调者已退出，exe 映像锁已释放");
         } else {
             log_event!("安装交接: 等待协调者退出超时，照常移交安装器（安装器侧兜底）");
@@ -529,7 +502,6 @@ fn complete_update_interaction(
             }
             let msg = format!("发现新版本 v{version}。\n是否打开网页下载免安装版？");
             if show_yes_no(&msg) {
-                // 用户已明确表达意图：后续动作不再因父进程消失而撤销（R2）。
                 ctx.mark_user_confirmed();
                 open_url(RELEASE_PAGE_URL);
             } else {
@@ -541,7 +513,6 @@ fn complete_update_interaction(
             SubprocessEnd::Done
         }
         CheckResult::InstalledReady(verified) => {
-            // 弹安装确认框之前再判一次：父已消失就不把一个无人接管的问题抛给用户。
             if ctx.abandoned() {
                 return SubprocessEnd::Abandoned;
             }
@@ -551,17 +522,13 @@ fn complete_update_interaction(
             );
             if !show_yes_no(&msg) {
                 record_skipped_version(&verified.version);
-                // 与其余模态框返回点一致：父进程若已消失，本次结果已无人消费（R1）。
                 if ctx.abandoned() {
                     return SubprocessEnd::Abandoned;
                 }
                 return SubprocessEnd::Done;
             }
-            // R2 分界：用户已在模态框里点「是」，此后父进程是否还在都不再撤销交接。
             ctx.mark_user_confirmed();
 
-            // 关键顺序：先发 EXIT_MAIN 让主进程退出让出 exe 映像，等单实例互斥量消失后再启动
-            // 安装器；安装器的 taskkill 仅负责清理残存进程。
             if let Err(e) = emit_protocol_line("EXIT_MAIN") {
                 if ctx.parent_alive() {
                     // 父进程仍在却收不到交接：它不会退出、也不会释放 exe 映像，此时启动安装器必然
@@ -574,17 +541,12 @@ fn complete_update_interaction(
                     show_error(&format!("无法通知主程序退出，已取消安装: {e}"));
                     return SubprocessEnd::Done;
                 }
-                // 父进程已消失：没有需要通知的对象，继续完成用户已确认的安装。
                 log_event!("EXIT_MAIN 写出失败 ({e})，但主进程已退出，继续安装");
             } else {
                 log_event!("已发出 EXIT_MAIN，等待主进程退出");
             }
             wait_main_instance_gone();
 
-            // 安装交接移交：协调者与主程序是**同一个 exe** 的两个进程，留在原地等安装器收场，
-            // 复制阶段必然撞上本进程的映像占用（运行中的映像不可覆写）。把「重验→启动→
-            // 等收场→补拉起」整体交给临时副本，本进程随即退出让出映像；「谁负责拉起」的
-            // 裁决随移交一起搬进副本（见 `installer::run_install_handoff`）。
             match spawn_install_helper(&verified) {
                 Ok(()) => log_event!("安装交接已移交给临时副本进程，协调者退出让出 exe 映像"),
                 Err(e) => {
@@ -607,7 +569,6 @@ fn complete_update_interaction(
             }
             if is_manual {
                 show_error(&format!("检查更新失败: {message}"));
-                // 模态框返回后再判一次：框可能一直开到父进程退出。
                 if ctx.abandoned() {
                     return SubprocessEnd::Abandoned;
                 }
@@ -651,9 +612,6 @@ fn open_url(url: &str) {
 mod tests {
     use super::*;
 
-    // Instant 的原点不可控（Windows 上就是 QPC 的开机计数），无法在用例里构造「接近
-    // 时钟原点」的时刻，因此这里只钉 delta。下溢的消失由「本模块不存在 Instant 回推」
-    // 这一结构事实承担，不靠用例假装覆盖。
     #[test]
     fn next_check_deadline_delta_matches_cooldown() {
         let now = Instant::now();
@@ -695,9 +653,6 @@ mod tests {
 
     #[test]
     fn no_update_message_reports_current_version_for_release_build() {
-        // 用字面 false 而不是 DEV_BUILD：单测必须与构建环境无关，环境里带了
-        // TRAFFIC_MONITOR_DEV_BUILD 不该让这条变红。「标记真的只由 dev 打包注入」由
-        // scripts/package.ts 的非 tag 分支显式清理 + 那次「带标记则该断言变红」的负例实测承担。
         let msg = no_update_message(true, false, "1.6.0").expect("手动检查应给出文案");
         assert_eq!(msg, "当前已是最新版本 (v1.6.0)。");
     }

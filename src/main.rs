@@ -84,38 +84,22 @@ pub(crate) fn current_main_hwnd() -> Option<HWND> {
     CURRENT_MAIN_HWND.load()
 }
 
-/// 启动参数一次性解析结果：`--quit` / `--check-update` / `--update-install` /
-/// `--manual` / 更新拉起标记 / 父身份绑定（`--parent-pid` 与 `--parent-start`）/
-/// 安装交接载荷（`--installer-path`、`--installer-hash`、`--app-exe`）。
-///
-/// 单一事实来源：`main()` 只扫描一次 `args_os`；优先级由 `main()` 开头的检查
-/// 顺序钉死（`--quit` → `--check-update` → `--update-install`）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CliArgs {
     quit: bool,
     check_update: bool,
-    /// 安装交接副本模式：更新协调者以临时目录里的自身副本 re-exec，
-    /// 携带下方三项载荷（见 `update::install_handoff_main`）。
     update_install: bool,
     manual: bool,
     relaunched_by_update: bool,
     /// 父进程 PID；缺失或非数字时保持 `None`，子进程据此退化为「无父可查」
     /// （恒视为父进程仍在），而不是按「父已退出」误杀手工调用。
     parent_pid: Option<u32>,
-    /// 父进程创建时刻（`GetProcessTimes` 的 FILETIME）。只传 PID 不足以判定父身份：
-    /// 长时间开机的机器上 PID 会被复用，必须靠创建时刻复核。
     parent_start: Option<u64>,
-    /// 交接载荷：已校验安装包路径 / 期望 SHA-256（hex）/ 补拉起目标（主程序安装
-    /// 路径）。用 `OsString` 承载：非 Unicode 可表示的路径必须原样保留，有损中转
-    /// 会指向另一个路径。
     installer_path: Option<std::ffi::OsString>,
     installer_hash: Option<String>,
     app_exe: Option<std::ffi::OsString>,
 }
 
-/// 一次遍历解析启动参数；无关参数即使非 Unicode 也只被忽略，不 panic。
-/// 比较为精确匹配：`--quit=1` 这类缀接形式判否；`--parent-pid` /
-/// `--parent-start` / 交接载荷三参数取紧随其后的一个参数为值，值不合形状即缺席。
 fn parse_cli_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> CliArgs {
     use std::ffi::OsStr;
     let mut cli = CliArgs::default();
@@ -139,8 +123,6 @@ fn parse_cli_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> CliArgs
         } else if s == OsStr::new(crate::config::INSTALLER_PATH_ARG) {
             cli.installer_path = take_value_os(&mut args);
         } else if s == OsStr::new(crate::config::INSTALLER_HASH_ARG) {
-            // 哈希是 ASCII hex，to_str 无损；与路径类载荷共用 take_value_os 的
-            // 「标志形态候选值不消费」语义，不走十进制解析入口。
             cli.installer_hash =
                 take_value_os(&mut args).and_then(|value| value.to_str().map(str::to_string));
         } else if s == OsStr::new(crate::config::APP_EXE_ARG) {
@@ -182,7 +164,6 @@ fn take_parent_value<T: std::str::FromStr>(
         Some(text) if !text.starts_with("--") => {}
         _ => return None,
     }
-    // 值已确认是 UTF-8 且非标志形态，消费掉再解析；解析失败说明参数确实无效。
     args.next()?.to_str()?.parse().ok()
 }
 
@@ -193,8 +174,7 @@ fn take_parent_value<T: std::str::FromStr>(
 /// 也会立刻误判为已退出。看门狗是唯一全生命周期不重建的顶层窗口，既是检索锚点，
 /// 也在重建间隙（主窗口不存在时）自行完成退出序列。
 fn quit_existing_instance() {
-    // WATCHDOG_CLASS 常量已含尾 NUL。
-    let class_name: Vec<u16> = WATCHDOG_CLASS.encode_utf16().collect();
+    let class_name = to_wide(WATCHDOG_CLASS);
     let class_pcw = PCWSTR(class_name.as_ptr());
     // SAFETY: class_name 以 NUL 结尾，查询不存在的窗口时安全返回错误。
     let hwnd = unsafe { FindWindowW(class_pcw, PCWSTR(std::ptr::null())) };
@@ -205,11 +185,7 @@ fn quit_existing_instance() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_USER_QUIT_REQUEST, WPARAM(0), LPARAM(0));
         }
-        // 轮询看门狗窗口消失即等价于进程退出：看门狗随进程结束而销毁，且不参与重建。
-        // 超时/轮询与子进程 `wait_main_instance_gone` 共用同一对常量（都是「等主进程
-        // 退净、上限 5 秒」，仅存在性探针不同）；`installer.iss` 的
-        // GracefulWaitTimeoutMs 同量级。
-        for _ in 0..(MAIN_EXIT_WAIT_TIMEOUT_MS / MAIN_EXIT_POLL_INTERVAL_MS) {
+        for _ in 0..(u64::from(MAIN_EXIT_WAIT_TIMEOUT_MS) / MAIN_EXIT_POLL_INTERVAL_MS) {
             std::thread::sleep(std::time::Duration::from_millis(MAIN_EXIT_POLL_INTERVAL_MS));
             let exist = unsafe { FindWindowW(class_pcw, PCWSTR(std::ptr::null())) };
             if exist.is_err() {
@@ -234,7 +210,6 @@ fn de_elevate_self(relaunched_by_update: bool) -> bool {
         }
     };
     if !elevated {
-        // 正向可观测点：由更新拉起且未提权，就是问题已修的现场证据（EnableDebugLog 下可见）。
         if relaunched_by_update {
             log_event!("完整性自检: 本次由更新拉起，未提权 (medium IL)");
         }
@@ -261,7 +236,10 @@ fn de_elevate_self(relaunched_by_update: bool) -> bool {
     // 退出前必须确认替代实例真的接管（单例互斥量出现），而不是只看 ShellExecuteW 的返回值
     // ——后者只说明 shell 接受了请求。
     if relay_via_shell()
-        && wait_main_instance_appear(MAIN_EXIT_WAIT_TIMEOUT_MS, MAIN_EXIT_POLL_INTERVAL_MS)
+        && wait_main_instance_appear(
+            u64::from(MAIN_EXIT_WAIT_TIMEOUT_MS),
+            MAIN_EXIT_POLL_INTERVAL_MS,
+        )
     {
         log_event!("自去提权: 本进程已提权，已经 explorer 中转拉起非提权实例并退出");
         return true;
@@ -311,8 +289,6 @@ fn relay_via_shell() -> bool {
 /// 调用点），本函数只保留「创建失败＝致命，弹框后退出」。
 fn init_single_instance() -> Option<crate::ffi_guard::MutexGuard> {
     crate::util::acquire_exclusive_mutex(crate::config::MUTEX_NAME, |_e| {
-        // 这一支到不了「已有实例」的情况（那支静默返回 None），文案不能写成
-        // 「程序已在运行」；「互斥量」是实现名词，换成人话。
         show_error("无法启动程序：创建单例锁失败，请重新启动程序；若反复出现请重启系统");
     })
 }
@@ -324,12 +300,12 @@ fn main() {
         return;
     }
 
+    // 调试日志开关必须在第一处可能写日志的调用之前加载：互斥量创建失败只在这里留痕，
+    // 否则「更新总是 BUSY」在 debug.log 里查不到原因。
+    refresh_debug_log_flag();
+
     // 必须在单例 Mutex 之前拦截 --check-update，否则子进程会被当作重复实例退出。
     if cli.check_update {
-        // 调试日志开关要在第一处可能写日志的调用之前加载：互斥量创建失败只在这里留痕，
-        // 否则「更新总是 BUSY」在 debug.log 里查不到原因。后续加载幂等。
-        refresh_debug_log_flag();
-
         // 跨进程更新互斥：同一会话内只允许一个更新子进程。位置必须在单例 Mutex
         // 之前——本路径刻意不持有单例锁。guard 须活到进程结束：它是「本进程是唯一
         // 更新者」的存活证明。
@@ -356,9 +332,6 @@ fn main() {
     // 交接副本刻意不持有单例锁——否则安装器 [Run] 拉起的新实例会被单例门误判为
     // 重复实例退出，装完的组件就没了。
     if cli.update_install {
-        // 调试日志开关要在第一处可能写日志的调用之前加载（再次加载幂等）。
-        refresh_debug_log_flag();
-
         // 跨进程更新互斥不在这里申请：协调者此刻多半仍持有它，提前申请只会拿到
         // 「已被占用」。install_handoff_main 等到「协调者已退出」之后再申请，那时确定可得。
         std::process::exit(install_handoff_main(
@@ -370,12 +343,6 @@ fn main() {
         ));
     }
 
-    // 调试日志开关要在第一处可能写日志的调用之前加载：自去提权的自检结论只落在日志里
-    // （见 `de_elevate_self`）。主进程只在本入口加载一次。
-    refresh_debug_log_flag();
-
-    // 自去提权必须早于单例锁与任何窗口创建：否则本进程已持有互斥量，替代实例会撞上
-    // 「重复实例静默退出」，结果是两个都退、组件反而没了（时序理由见 `de_elevate_self`）。
     if de_elevate_self(cli.relaunched_by_update) {
         return;
     }
@@ -469,15 +436,11 @@ fn main() {
     register_session_notification(hwnd);
 
     init_cleanup_temp();
-    // 更新流程 relaunch 拉起的进程（安装器已收场后重新拉起，无论装成没装成；
-    // 以及 UAC 取消、安装器启动失败）：推迟首个自动检查周期，避免刚决策过
-    // 同一版本又立刻弹一次确认框。
     if cli.relaunched_by_update {
         defer_initial_auto_check();
     }
     start_auto_check();
 
-    // 一次性定时器：到时后 trim 初始化冷页；ID 99 不与监测定时器冲突。
     unsafe {
         let _ = SetTimer(
             Some(hwnd),
@@ -507,7 +470,6 @@ fn run_message_loop() {
             match GetMessageW(&mut msg, None, 0, 0).0 {
                 0 => break,
                 -1 => {
-                    // 勿改为读返回的 Err：GetMessageW 返回 BOOL，失败以 -1 表达，没有 Err 可取。
                     let last = GetLastError();
                     show_error(&format!("消息循环 GetMessageW 致命错误: 0x{:08X}", last.0));
                     break;
@@ -521,8 +483,6 @@ fn run_message_loop() {
     }
 }
 
-/// 启动与 Explorer 重建共用的资源绑定尾段：托盘图标 → 渲染参数 → 窗口失效
-/// → 监测定时器。两条生命周期路径共用唯一实现，失败文案由调用方报告。
 fn bind_display_and_timers(hwnd: HWND) -> bool {
     // 托盘为 best-effort：失败不阻断监测主功能，由 diag 留痕。
     if !create_tray_icon(hwnd) {
@@ -621,7 +581,6 @@ pub(crate) fn live_main_hwnd() -> Option<HWND> {
     unsafe { IsWindow(Some(hwnd)) }.as_bool().then_some(hwnd)
 }
 
-/// 退出请求的幂等门：`flag` 由 false 翻到 true 的那一次才是真正的执行者。
 fn claim_exit_request(flag: &AtomicBool) -> bool {
     !flag.swap(true, Ordering::AcqRel)
 }
@@ -665,7 +624,6 @@ fn apply_theme_change(hwnd: HWND) {
     }
 }
 
-/// 看门狗收到主题广播后把重绘落到当前主窗口；重建间隙无主窗口则无事可做。
 fn apply_theme_change_to_main() {
     if let Some(hwnd) = live_main_hwnd() {
         apply_theme_change(hwnd);
@@ -893,8 +851,6 @@ pub extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
 
 #[cfg(test)]
 mod tests {
-    //! 看门狗控制入口的语义测试：只覆盖纯判定与句柄校验，不创建真实窗口。
-    //! 恢复能力表（托盘/会话通知补做失败路径）的用例随其实现搬到 `crate::recovery`。
 
     use super::{CURRENT_MAIN_HWND, claim_exit_request, live_main_hwnd, parse_cli_args};
 
@@ -915,7 +871,6 @@ mod tests {
 
     #[test]
     fn cli_args_require_exact_match() {
-        // 缀接形式与旧 `==` 语义一致判否：精确匹配才算数（父身份参数连同其值一并判否）。
         let cli = parse_cli_args(
             [
                 "--quit=1",
@@ -982,8 +937,6 @@ mod tests {
 
     #[test]
     fn cli_args_handoff_payload_degrades_without_consuming_flags() {
-        // 值位置出现标志形态时不吞掉后续标志：--installer-path 按缺席处理，
-        // --installer-hash 仍取到它自己的值（与父身份参数同一约定）。
         let cli = parse_cli_args(
             [
                 "--update-install",
@@ -1003,8 +956,6 @@ mod tests {
     #[test]
     fn cli_args_handoff_paths_survive_non_utf8_values() {
         use std::os::windows::ffi::OsStringExt;
-        // 路径载荷不要求 UTF-8 可解码：非 UTF-8 的路径必须以 OsString 原样保留，
-        // 走 to_string 的有损中转会替换成 U+FFFD 从而指向另一个路径。
         let non_utf8 = std::ffi::OsString::from_wide(&[0xD800u16]);
         let cli = parse_cli_args([
             std::ffi::OsString::from("--update-install"),
@@ -1041,8 +992,6 @@ mod tests {
 
     #[test]
     fn cli_args_degrade_when_parent_identity_is_incomplete_or_invalid() {
-        // 值缺失/非数字 ⇒ 保持 None（探针退化为「无父可查」），
-        // 绝不能把残缺参数当成「父已退出」：那会误杀手工 `--check-update --manual`。
         let cli = parse_cli_args(
             ["--parent-pid", "--parent-start", "abc", "--manual"]
                 .into_iter()
@@ -1052,7 +1001,6 @@ mod tests {
         assert_eq!(cli.parent_start, None);
         assert!(cli.manual);
 
-        // 只有一个参数（另一半缺席）同样退化。
         let cli = parse_cli_args(
             ["--parent-start", "42"]
                 .into_iter()
@@ -1064,8 +1012,6 @@ mod tests {
 
     #[test]
     fn cli_args_do_not_swallow_a_following_flag_as_parent_value() {
-        // 残缺命令行（手打）：值位置的参数本身是标志时不得被吞掉，
-        // 否则 `--parent-pid --manual` 会静默把手动标记丢掉。
         let cli = parse_cli_args(
             ["--check-update", "--parent-pid", "--manual"]
                 .into_iter()
@@ -1079,10 +1025,8 @@ mod tests {
     #[test]
     fn cli_args_parses_each_flag_and_ignores_unknown() {
         use std::os::windows::ffi::OsStringExt;
-        // 逐个标记：单个参数应只点亮对应位。
         let cli = parse_cli_args([std::ffi::OsString::from("--quit")]);
         assert!(cli.quit && !cli.check_update && !cli.manual && !cli.relaunched_by_update);
-        // 未知参数与非 Unicode 参数只被忽略，不 panic。
         let cli = parse_cli_args(
             ["--unknown", crate::config::RELAUNCHED_BY_UPDATE_ARG]
                 .into_iter()
@@ -1096,8 +1040,6 @@ mod tests {
 
     #[test]
     fn exit_request_gate_accepts_only_first_request() {
-        // --quit 可能因轮询/重试重复投递：只有第一次请求执行退出序列，
-        // 后续请求必须被幂等门吞掉（不重复清理托盘、不重复 PostQuitMessage）。
         let gate = AtomicBool::new(false);
         assert!(claim_exit_request(&gate), "首次请求应执行退出序列");
         assert!(!claim_exit_request(&gate), "重复请求应被吞掉");
@@ -1107,12 +1049,9 @@ mod tests {
 
     #[test]
     fn stale_main_hwnd_is_rejected() {
-        // 模拟 Explorer 重建后残留的旧句柄：IsWindow 必须否决它，使需要向当前主窗口
-        // 投递主题/重绘等动作的路径跳过失效目标，而不是把消息投给已销毁的窗口。
         CURRENT_MAIN_HWND.store_raw(0x0BAD_F00D);
         assert!(live_main_hwnd().is_none());
 
-        // 重建间隙（CURRENT_MAIN_HWND 为空）同样没有可转发的目标。
         CURRENT_MAIN_HWND.clear();
         assert!(live_main_hwnd().is_none());
     }

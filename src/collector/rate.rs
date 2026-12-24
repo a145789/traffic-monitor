@@ -7,10 +7,13 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// 上次采样的 (入站字节, 出站字节, 采样时刻)。
 /// 时刻用于在采样间隔波动时（如断网退避从 1s 切到 15s）把累计差值归一化为"每秒字节"，
 /// 避免恢复瞬间显示偏大 N 倍的虚假峰值。
-pub(super) type Sample = (u64, u64, Instant);
+pub(super) struct Sample {
+    pub(super) in_octets: u64,
+    pub(super) out_octets: u64,
+    pub(super) sampled_at: Instant,
+}
 
 /// 选择总流量（上行+下行）最大的单一网卡，更新历史并清理已离线 LUID。
 /// 每 tick 独立重新择大，无跨周期赢家粘滞、无多卡累加（见 AGENTS.md 第 3 条）。
@@ -24,11 +27,12 @@ pub(super) fn select_winner_interface(
     let mut best_speed_up: u32 = 0;
 
     for (luid, (in_octets, out_octets)) in current_data {
-        if let Some(&(prev_in, prev_out, prev_time)) = history.get(luid) {
-            // 用 saturating_duration_since 而非 duration_since 以防止时间回退导致崩溃。
-            let elapsed_ms = now.saturating_duration_since(prev_time).as_millis() as u64;
-            let speed_down = normalize_bytes_per_sec(in_octets.saturating_sub(prev_in), elapsed_ms);
-            let speed_up = normalize_bytes_per_sec(out_octets.saturating_sub(prev_out), elapsed_ms);
+        if let Some(prev) = history.get(luid) {
+            let elapsed_ms = now.saturating_duration_since(prev.sampled_at).as_millis() as u64;
+            let speed_down =
+                normalize_bytes_per_sec(in_octets.saturating_sub(prev.in_octets), elapsed_ms);
+            let speed_up =
+                normalize_bytes_per_sec(out_octets.saturating_sub(prev.out_octets), elapsed_ms);
             let total = speed_down as u64 + speed_up as u64;
 
             if total > max_total {
@@ -40,7 +44,14 @@ pub(super) fn select_winner_interface(
     }
 
     for (luid, (in_octets, out_octets)) in current_data {
-        history.insert(*luid, (*in_octets, *out_octets, now));
+        history.insert(
+            *luid,
+            Sample {
+                in_octets: *in_octets,
+                out_octets: *out_octets,
+                sampled_at: now,
+            },
+        );
     }
     history.retain(|luid, _| current_data.contains_key(luid));
 
@@ -51,8 +62,6 @@ pub(super) fn select_winner_interface(
 /// 计算全程在 `u128` 下进行：`delta_bytes` 以完整 u64 参与乘除，仅在最终落盘 u32 时才截断，
 /// 避免「先截后除」在大流量 + 长间隔组合下低估真实速率。`u64 * 1000` 上限约 1.8e22，远小于
 /// u128::MAX，无溢出风险。
-/// `delta_bytes` 是本周期累计字节增量（已 saturating_sub 过初值）；`elapsed_ms` 的 `max(1)`
-/// 是纯零除兜底（正常采样间隔恒 > 0）。
 fn normalize_bytes_per_sec(delta_bytes: u64, elapsed_ms: u64) -> u32 {
     let ms = elapsed_ms.max(1) as u128;
     let scaled = delta_bytes as u128 * 1000 / ms;
@@ -115,8 +124,22 @@ mod tests {
         let t0 = Instant::now();
         let t1 = t0 + std::time::Duration::from_secs(1);
 
-        history.insert(100, (10000, 5000, t0));
-        history.insert(200, (20000, 10000, t0));
+        history.insert(
+            100,
+            Sample {
+                in_octets: 10000,
+                out_octets: 5000,
+                sampled_at: t0,
+            },
+        );
+        history.insert(
+            200,
+            Sample {
+                in_octets: 20000,
+                out_octets: 10000,
+                sampled_at: t0,
+            },
+        );
 
         let mut current = HashMap::new();
         current.insert(100, (10800, 5200));
@@ -140,7 +163,7 @@ mod tests {
         assert_eq!(up, 0);
 
         assert!(history.contains_key(&100));
-        assert_eq!(history.get(&100).unwrap().0, 5000);
+        assert_eq!(history.get(&100).unwrap().in_octets, 5000);
 
         // 空输入恒返回零值：network.rs 的断网判定只查 is_empty，蕴含依赖于此。
         assert_eq!(
@@ -155,7 +178,14 @@ mod tests {
         let t0 = Instant::now();
         let t1 = t0 + std::time::Duration::from_secs(1);
 
-        history.insert(100, (10000, 5000, t0));
+        history.insert(
+            100,
+            Sample {
+                in_octets: 10000,
+                out_octets: 5000,
+                sampled_at: t0,
+            },
+        );
 
         let mut current = HashMap::new();
         current.insert(100, (8000, 4000));
@@ -170,8 +200,22 @@ mod tests {
         let mut history = HashMap::new();
         let t0 = Instant::now();
 
-        history.insert(100, (10000, 5000, t0));
-        history.insert(200, (20000, 10000, t0));
+        history.insert(
+            100,
+            Sample {
+                in_octets: 10000,
+                out_octets: 5000,
+                sampled_at: t0,
+            },
+        );
+        history.insert(
+            200,
+            Sample {
+                in_octets: 20000,
+                out_octets: 10000,
+                sampled_at: t0,
+            },
+        );
 
         let mut current = HashMap::new();
         current.insert(200, (21000, 10500));
@@ -187,7 +231,14 @@ mod tests {
         let t0 = Instant::now();
         let t1 = t0 + std::time::Duration::from_secs(15);
 
-        history.insert(100, (10000, 5000, t0));
+        history.insert(
+            100,
+            Sample {
+                in_octets: 10000,
+                out_octets: 5000,
+                sampled_at: t0,
+            },
+        );
 
         let mut current = HashMap::new();
         current.insert(100, (160000, 35000));

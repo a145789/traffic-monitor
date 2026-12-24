@@ -29,8 +29,7 @@ use crate::config::{
 /// 业务字符串 → NUL 结尾 UTF-16。Win32 API 的标准入口。
 ///
 /// 只用于进程内已是合法 `str` 的业务文案；路径与外部原始数据请用 [`os_to_wide`]
-/// （无损，勿经 `to_string_lossy()` 中转）。`config` 中已含尾 NUL 的常量请直接
-/// `encode_utf16().collect()`，再套本函数会多一个 NUL。
+/// （无损，勿经 `to_string_lossy()` 中转）。
 pub fn to_wide(s: &str) -> Vec<u16> {
     let mut v = Vec::with_capacity(s.len() + 1);
     v.extend(s.encode_utf16());
@@ -145,7 +144,6 @@ pub fn window_process_is_elevated(hwnd: HWND) -> Option<bool> {
     }
 }
 
-/// `TOKEN_ELEVATION` 的读取与判定：上面两个入口的唯一实现。
 fn token_is_elevated(token: HANDLE) -> Option<bool> {
     let mut info = TOKEN_ELEVATION::default();
     let mut returned = 0u32;
@@ -170,13 +168,12 @@ fn token_is_elevated(token: HANDLE) -> Option<bool> {
 /// 全项目唯一的 `CreateMutexW` 调用点，收口这条 API 非直觉的判重协议：命中「同名已存在」时返回
 /// 的是 `Ok`，`ERROR_ALREADY_EXISTS` 由紧接其后读取的 last-error 带外输出，**不在** `Err` 分支
 /// 上——判定必须紧贴创建调用，中间不得插入覆盖 last-error 的 Win32 调用。
-/// 两种失败成因返回值相同，语义差异由 `on_create_error` 在调用点表达；`name` 参数化让测试用专属名字，且须以 NUL 结尾。
+/// 两种失败成因返回值相同，语义差异由 `on_create_error` 在调用点表达；`name` 参数化让测试用专属名字。
 pub fn acquire_exclusive_mutex(
     name: &str,
     on_create_error: impl FnOnce(windows::core::Error),
 ) -> Option<crate::ffi_guard::MutexGuard> {
-    debug_assert!(name.ends_with('\0'), "互斥量名必须以 NUL 结尾");
-    let mutex_name: Vec<u16> = name.encode_utf16().collect();
+    let mutex_name = to_wide(name);
     // SAFETY: mutex_name 以 NUL 结尾，且在本函数返回前保持存活与不可变；CreateMutexW
     // 只同步读取缓冲区，不保留指针。成功返回的句柄是全新取得的独占所有权，经下面互斥的
     // 两条分支移入 MutexGuard 或就地关闭，各只执行一次。
@@ -206,8 +203,7 @@ pub fn acquire_exclusive_mutex(
 /// 判错的最坏后果只是多一次注定按重复实例静默退出的进程创建；反过来把错误当成
 /// 「存在」，会让该补拉起的不补（组件真消失）、该让位的不让位（两个实例并存）。
 pub fn main_instance_exists() -> bool {
-    // MUTEX_NAME 常量已含尾 NUL。
-    let name: Vec<u16> = crate::config::MUTEX_NAME.encode_utf16().collect();
+    let name = to_wide(crate::config::MUTEX_NAME);
     // SAFETY: name 以 NUL 结尾；句柄仅用于存在性探测，成功取得时立即关闭。
     // 最小权限：SYNCHRONIZE 只够打开既有互斥量做存在性探测。
     match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
@@ -299,9 +295,6 @@ impl AtomicPowerNotify {
         self.0.store(handle.0, std::sync::atomic::Ordering::Release);
     }
 
-    /// 只读查询「该项订阅是否仍然在册」。唯一消费者是恢复调度器的补注册路径：
-    /// 句柄为空 ⇔ 那条订阅不在，而订阅不在就再也收不到对应通知，必须在周期 tick 上
-    /// 补回来，不能等下一次同源事件（它永远不会来）。
     pub fn load(&self) -> Option<HPOWERNOTIFY> {
         let raw = self.0.load(std::sync::atomic::Ordering::Acquire);
         if raw == 0 {
@@ -504,7 +497,6 @@ pub fn app_data_dir() -> std::path::PathBuf {
     local_appdata_base().join(APP_DATA_DIR_NAME)
 }
 
-/// 日志完整路径。
 fn debug_log_path() -> std::path::PathBuf {
     debug_log_path_for_base(&local_appdata_base())
 }
@@ -776,14 +768,23 @@ mod tests {
 
     #[test]
     fn test_win32_code_from_hresult_folds_only_facility_win32() {
-        // ERROR_CANCELLED(1223) / ERROR_FILE_NOT_FOUND(2) 的 HRESULT 必须折回裸码：
-        // 三个调用点靠裸码比较分支，折不出来就会落进保守分支。
-        assert_eq!(win32_code_from_hresult(0x8007_04C7), Some(1223));
-        assert_eq!(win32_code_from_hresult(0x8007_0002), Some(2));
-        // 非 FACILITY_WIN32 的 HRESULT 无裸码可取，必须返回 None 而不是 0
-        // （当作 0 会被误判成某个具体分支）。
-        assert_eq!(win32_code_from_hresult(0x8000_4005), None); // E_FAIL
-        assert_eq!(win32_code_from_hresult(0x8007_0000), Some(0));
+        use windows::Win32::Foundation::{
+            E_FAIL, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+        };
+        let hresult_from_win32 = |code: u32| 0x8007_0000 | code;
+        assert_eq!(
+            win32_code_from_hresult(hresult_from_win32(ERROR_CANCELLED.0)),
+            Some(ERROR_CANCELLED.0)
+        );
+        assert_eq!(
+            win32_code_from_hresult(hresult_from_win32(ERROR_FILE_NOT_FOUND.0)),
+            Some(ERROR_FILE_NOT_FOUND.0)
+        );
+        assert_eq!(win32_code_from_hresult(E_FAIL.0 as u32), None);
+        assert_eq!(
+            win32_code_from_hresult(hresult_from_win32(ERROR_SUCCESS.0)),
+            Some(ERROR_SUCCESS.0)
+        );
     }
 
     #[test]
@@ -808,9 +809,6 @@ mod tests {
 
     #[test]
     fn test_reg_remove_value_deletes_with_write_access() {
-        // 回归：`reg_remove_value` 曾用 `open()`（只请求 KEY_READ）打开再删值，而
-        // `RegDeleteValueW` 需要 KEY_SET_VALUE，删除因此恒失败于 ERROR_ACCESS_DENIED
-        // ——「取消开机自启」静默失效。这里用真实 HKCU 做一次写入→删除往返。
         const SUBKEY: &str = "Software\\Traffic Monitor Test\\remove_value";
         const VALUE: &str = "probe";
         // 受限环境（沙箱、无 HKCU 写权限）写不进去就无从验证删除，直接跳过。这个守卫
@@ -821,9 +819,7 @@ mod tests {
         assert_eq!(reg_read_string(SUBKEY, VALUE).as_deref(), Some("x"));
         assert!(reg_remove_value(SUBKEY, VALUE), "有写权限时必须删除成功");
         assert_eq!(reg_read_string(SUBKEY, VALUE), None);
-        // 值已不在：再次删除返回 false，调用方据此判定「已经不在」。
         assert!(!reg_remove_value(SUBKEY, VALUE));
-        // 清理：连同本次测试用的键一起删掉，不在用户注册表里留残迹。
         let _ = CURRENT_USER
             .options()
             .write()

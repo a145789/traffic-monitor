@@ -37,6 +37,11 @@ use super::cache::{create_locked_installer, open_locked_installer};
 use super::crypto::compute_sha256_hex_locked;
 use super::http::{FetchFileError, fetch_to_file};
 
+const _: () = assert!(
+    INSTALLER_LAUNCH_MAX_ATTEMPTS >= 1,
+    "安装器启动重试上限至少为 1"
+);
+
 #[derive(Debug)]
 pub(super) struct VerifiedInstaller {
     pub(super) version: String,
@@ -122,7 +127,6 @@ fn verify_locked_installer(
     expected_hash_hex: &str,
 ) -> Result<VerifiedInstaller, VerifyFailure> {
     let mut file_lock = open_locked_installer(&path).map_err(VerifyFailure::Open)?;
-    // 对已锁定句柄哈希：验的就是将要持有的同一句柄，验后换文件无窗口。
     let existing_hash =
         compute_sha256_hex_locked(&mut file_lock).map_err(|_| VerifyFailure::Content)?;
     if existing_hash.to_uppercase() != expected_hash_hex {
@@ -156,7 +160,6 @@ pub(super) fn verify_installer_with_retry(
         if !should_retry_verify(&failure, attempt) {
             return None;
         }
-        // 走到这里必然是可重试的瞬态打开失败（内容层失败已被判据拒掉）。
         if let VerifyFailure::Open(e) = &failure {
             log_event!("安装包重验打开失败 ({e})，重试");
         }
@@ -167,10 +170,6 @@ pub(super) fn verify_installer_with_retry(
     }
 }
 
-/// 重验的重试判据（纯函数）。
-///
-/// 内容层失败是终局；打开失败里只有瞬态占用值得重试，且尝试次数未达
-/// `INSTALLER_LAUNCH_MAX_ATTEMPTS`（与安装器启动共用同一对常量）。
 fn should_retry_verify(failure: &VerifyFailure, attempt: u32) -> bool {
     match failure {
         VerifyFailure::Content => false,
@@ -204,8 +203,6 @@ pub(super) fn fetch_verified_installer(
     let mut write_lock = match create_locked_installer(temp_path) {
         Ok(f) => f,
         Err(e) => {
-            // 仅文件仍存在（上一次删除被瞬时占用挡下）才等一次重试；
-            // 权限、路径等硬失败直接返回，不空等。
             if e.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(FetchFileError::Local("创建安装包文件失败".to_string()));
             }
@@ -231,8 +228,6 @@ pub(super) fn fetch_verified_installer(
         // 先释放写锁再删，否则 Windows 下删除被占用文件会失败而残留。
         drop(write_lock);
         let _ = std::fs::remove_file(temp_path);
-        // 错误来源由产生处分类，原样透传：Download 回落代理，Local 直接返回，
-        // Cancelled 静默放弃。
         return Err(e);
     }
     // 降级为只读共享锁：映像加载器以 FILE_SHARE_READ|FILE_SHARE_DELETE 打开，
@@ -273,8 +268,9 @@ pub(super) fn fetch_verified_installer(
 /// 超时/轮询与 `--quit` 的 `quit_existing_instance` 共用同一对常量；本子进程在
 /// main() 单例锁创建前即被拦截，自身绝不持有该互斥量。
 pub(super) fn wait_main_instance_gone() {
-    let name: Vec<u16> = crate::config::MUTEX_NAME.encode_utf16().collect();
-    let deadline = Instant::now() + std::time::Duration::from_millis(MAIN_EXIT_WAIT_TIMEOUT_MS);
+    let name = to_wide(crate::config::MUTEX_NAME);
+    let deadline =
+        Instant::now() + std::time::Duration::from_millis(u64::from(MAIN_EXIT_WAIT_TIMEOUT_MS));
     let mut logged_probe_error = false;
 
     loop {
@@ -283,8 +279,6 @@ pub(super) fn wait_main_instance_gone() {
         // 主进程提权运行时低完整性子进程只会拿到 ACCESS_DENIED 而非「已消失」。
         match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
             Err(e) => {
-                // 错误码取自 Err 自带的那份：`BOOL → Err` 转换时 crate 已读过 last-error，
-                // 再裸读一次是同一事实的重复表示。取不到裸码（None）落在下面的保守侧。
                 if win32_code_from_hresult(e.code().0 as u32) == Some(ERROR_FILE_NOT_FOUND.0) {
                     return;
                 }
@@ -336,7 +330,8 @@ pub(super) fn relaunch_main_app() {
 pub(super) fn relaunch_main_app_at(exe: &std::path::Path) -> bool {
     let path_wide = os_to_wide(exe.as_os_str());
     let args_wide = to_wide(RELAUNCHED_BY_UPDATE_ARG);
-    for attempt in 1..=INSTALLER_LAUNCH_MAX_ATTEMPTS {
+    let mut attempt = 1;
+    loop {
         // SAFETY: 两个缓冲均含尾 NUL，ShellExecuteW 同步返回前存活。
         let result = unsafe {
             ShellExecuteW(
@@ -348,24 +343,21 @@ pub(super) fn relaunch_main_app_at(exe: &std::path::Path) -> bool {
                 SW_SHOWNORMAL,
             )
         };
-        // >32 即 shell 接受了请求（该 API 的返回值约定）。
         if result.0 as isize > 32 {
             return true;
         }
-        if attempt == INSTALLER_LAUNCH_MAX_ATTEMPTS {
+        if attempt >= INSTALLER_LAUNCH_MAX_ATTEMPTS {
             log_event!(
                 "重新拉起主程序失败: ShellExecuteW 返回 {}（组件不会自动回来）",
                 result.0 as isize
             );
             return false;
         }
+        attempt += 1;
         std::thread::sleep(std::time::Duration::from_millis(
             INSTALLER_LAUNCH_RETRY_DELAY_MS,
         ));
     }
-    // `INSTALLER_LAUNCH_MAX_ATTEMPTS` 为 0 时上面一次都没尝试：没有请求被发出，
-    // 就没有请求被接受，按未接受上报（常量现为 3，此支是常量取 0 时的保守落点）。
-    false
 }
 
 /// 把安装交接移交给临时目录里的自身副本进程（模块头说明了为什么必须移交）。
@@ -429,8 +421,6 @@ fn is_transient_code(code: u32) -> bool {
     code == ERROR_SHARING_VIOLATION.0 || code == ERROR_LOCK_VIOLATION.0
 }
 
-/// 交接路径上的瞬态占用判据：落在这里的失败都以 `io::Error` 报错（副本落盘/复制、
-/// `Command::spawn`、副本重验时打开安装包），裸码取自 `raw_os_error`。
 fn is_transient_sharing_error(e: &std::io::Error) -> bool {
     e.raw_os_error()
         .is_some_and(|code| is_transient_code(code as u32))
@@ -489,8 +479,6 @@ pub(super) fn run_install_handoff(verified: VerifiedInstaller, app_exe: &std::pa
             show_error(&format!("启动安装程序失败 (错误码: {code})"));
         }
         Err(InstallerLaunch::FailedWithoutCode) => {
-            // 取不到裸 Win32 码时 `Failed(0)` 会把这个框拼成「错误码: 0」——用户拿不到
-            // 任何信息，所以这一支只写现场日志；恢复动作与 `Failed` 完全一致。
             log_event!("安装器启动失败（Err 不带 Win32 错误码），重新拉起主程序");
             let _ = relaunch_main_app_at(app_exe);
         }
@@ -505,8 +493,6 @@ pub(super) fn run_install_handoff(verified: VerifiedInstaller, app_exe: &std::pa
 fn settle_failure_message(exit_code: Option<u32>, relaunched: bool) -> String {
     let cause = match exit_code {
         Some(code) => format!("安装器未跑完（退出码 {code}）"),
-        // 不编造退出码：`None` 的两个成因（等待超时、取码失败）都在括号里说明；
-        // 写成「退出码 0」会被读成「已经跑完了」。
         None => "未取得安装器退出码（等待超时或取码失败）".to_string(),
     };
     if relaunched {
@@ -586,17 +572,10 @@ fn try_launch_installer(path: &std::path::Path) -> Result<InstallerProcess, Inst
             Err(InstallerLaunch::FailedWithoutCode)
         }
         Ok(()) => Ok(InstallerProcess(sei.hProcess)),
-        // 失败分类读 Err 自带的码，不再裸读 last-error（见 classify_launch_hresult）。
         Err(e) => Err(classify_launch_hresult(e.code().0 as u32)),
     }
 }
 
-/// `ShellExecuteExW` 失败的唯一分类处（纯函数：入参是 `Err` 携带的 HRESULT）。
-///
-/// - `ERROR_CANCELLED` ⇒ `Cancelled`：UAC 被用户取消，调用方据此重新拉起主程序。
-/// - 其余裸 Win32 码 ⇒ `Failed(code)`：原样交给调用方决定是否重试/弹框。
-/// - 取不到裸码（HRESULT 非 `FACILITY_WIN32`）或裸码恰为 0 ⇒ `FailedWithoutCode`：
-///   `Failed(0)` 会弹成「启动安装程序失败 (错误码: 0)」，没有信息也无法据以行动。
 fn classify_launch_hresult(hresult: u32) -> InstallerLaunch {
     match win32_code_from_hresult(hresult) {
         Some(code) if code == ERROR_CANCELLED.0 => InstallerLaunch::Cancelled,
@@ -608,17 +587,18 @@ fn classify_launch_hresult(hresult: u32) -> InstallerLaunch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::{E_FAIL, ERROR_ACCESS_DENIED, ERROR_SUCCESS};
+
+    fn hresult_from_win32(code: u32) -> u32 {
+        0x8007_0000 | code
+    }
 
     #[test]
     fn test_transient_code_truth_table_through_both_wrappers() {
-        // 副本落盘/复制、spawn、重验打开与安装器启动面对同一类瞬态（刚写完的文件被
-        // 杀软实时扫描占用），但报错形态不同：io::Error 的裸码取自 raw_os_error（i32），
-        // 启动侧取自 Failed(u32)。同一真值表经两个 wrapper 各走一遍，钉死委托适配。
         for (code, transient) in [
             (ERROR_SHARING_VIOLATION.0, true),
             (ERROR_LOCK_VIOLATION.0, true),
-            // 访问拒绝不是「稍后重试就能好」的占用形态，必须立即按失败上报。
-            (5, false),
+            (ERROR_ACCESS_DENIED.0, false),
         ] {
             assert!(is_transient_code(code) == transient);
             let io = std::io::Error::from_raw_os_error(code as i32);
@@ -627,9 +607,6 @@ mod tests {
         }
     }
 
-    /// 重验的失败归因必须区分「打不开」与「内容不符」：前者可重试（见
-    /// [`should_retry_verify`]），后者是终局。这里只钉住归因本身，不真跑重试
-    /// （重试要占住安装包 400ms×N，属时序成本，不适合进单测）。
     #[test]
     fn test_verify_failure_distinguishes_open_from_content() {
         let missing = cache_test_path("verify-missing");
@@ -655,18 +632,11 @@ mod tests {
         let _ = std::fs::remove_file(&tampered);
     }
 
-    /// 重试上限与「内容层终局」由唯一判据钉住：`should_retry_verify` 是重试回路唯一的
-    /// 放行点，回路本身（真实睡眠 + 真实打开）不进单测——真跑要另起进程持写锁并空等
-    /// 400ms×N，属时序成本。
-    /// 缺口（未实测）：本用例只钉判据的放行次数，不覆盖 `verify_installer_with_retry`
-    /// 的睡眠与循环实现；真实 `ERROR_SHARING_VIOLATION` 打开失败也未在本机实测。
     #[test]
     fn test_verify_retry_capped_at_max_attempts_and_never_for_content() {
         let transient = VerifyFailure::Open(std::io::Error::from_raw_os_error(
             ERROR_SHARING_VIOLATION.0 as i32,
         ));
-        // 每放行一次就多尝试一次，故总尝试次数 = 放行次数 + 1。常量取 0 时回路仍会
-        // 尝试一次再返回 `None`（同 `relaunch_main_app_at` 的保守落点），故与 `.max(1)` 比。
         let retries = (1..=INSTALLER_LAUNCH_MAX_ATTEMPTS + 1)
             .filter(|attempt| should_retry_verify(&transient, *attempt))
             .count();
@@ -676,9 +646,9 @@ mod tests {
             "瞬态打开失败的总尝试次数必须恰好是 INSTALLER_LAUNCH_MAX_ATTEMPTS"
         );
 
-        // 内容层失败在任何尝试次数上都不放行：重试同一个文件只会重复同一次比较。
-        // 非瞬态打开失败（访问拒绝）同理，它不会「稍后自己好起来」。
-        let permanent = VerifyFailure::Open(std::io::Error::from_raw_os_error(5));
+        let permanent = VerifyFailure::Open(std::io::Error::from_raw_os_error(
+            ERROR_ACCESS_DENIED.0 as i32,
+        ));
         for attempt in 1..=INSTALLER_LAUNCH_MAX_ATTEMPTS + 1 {
             assert!(
                 !should_retry_verify(&VerifyFailure::Content, attempt),
@@ -693,12 +663,13 @@ mod tests {
 
     #[test]
     fn test_permanent_launch_errors_are_not_retried() {
-        // 「启动成功不重试」这一条不再在这里断言：它已由类型接管——`InstallerLaunch`
-        // 只描述启动失败，启动成功返回的是 `InstallerProcess`，压根进不了本判据。
         assert!(!is_transient_launch_error(&InstallerLaunch::Cancelled));
-        assert!(!is_transient_launch_error(&InstallerLaunch::Failed(5)));
-        assert!(!is_transient_launch_error(&InstallerLaunch::Failed(2)));
-        // 无码失败没有可重试的判据，必须与永久失败同侧。
+        assert!(!is_transient_launch_error(&InstallerLaunch::Failed(
+            ERROR_ACCESS_DENIED.0
+        )));
+        assert!(!is_transient_launch_error(&InstallerLaunch::Failed(
+            ERROR_FILE_NOT_FOUND.0
+        )));
         assert!(!is_transient_launch_error(
             &InstallerLaunch::FailedWithoutCode
         ));
@@ -706,42 +677,32 @@ mod tests {
 
     #[test]
     fn test_launch_failure_classification_keeps_win32_codes() {
-        // HRESULT_FROM_WIN32(ERROR_CANCELLED = 1223)：UAC 取消必须仍走 Cancelled。
         assert_eq!(
-            classify_launch_hresult(0x8007_04C7),
+            classify_launch_hresult(hresult_from_win32(ERROR_CANCELLED.0)),
             InstallerLaunch::Cancelled
         );
-        // 其余 Win32 码折回裸码后原样保留，重试判据（占用/锁定）才能继续生效。
         assert_eq!(
-            classify_launch_hresult(0x8007_0005),
-            InstallerLaunch::Failed(5)
+            classify_launch_hresult(hresult_from_win32(ERROR_ACCESS_DENIED.0)),
+            InstallerLaunch::Failed(ERROR_ACCESS_DENIED.0)
         );
         assert_eq!(
-            classify_launch_hresult(0x8007_0020),
+            classify_launch_hresult(hresult_from_win32(ERROR_SHARING_VIOLATION.0)),
             InstallerLaunch::Failed(ERROR_SHARING_VIOLATION.0)
         );
     }
 
     #[test]
     fn test_launch_failure_without_win32_code_has_no_dialog_code() {
-        // E_FAIL：非 FACILITY_WIN32，取不到裸码——必须落到无码分支，不能变成
-        // Failed(0) 被拼成「错误码: 0」弹给用户。
         assert_eq!(
-            classify_launch_hresult(0x8000_4005),
+            classify_launch_hresult(E_FAIL.0 as u32),
             InstallerLaunch::FailedWithoutCode
         );
-        // 裸码恰为 0（ERROR_SUCCESS）也不是失败的诊断信息，同样归无码分支。
         assert_eq!(
-            classify_launch_hresult(0x8007_0000),
+            classify_launch_hresult(hresult_from_win32(ERROR_SUCCESS.0)),
             InstallerLaunch::FailedWithoutCode
         );
     }
 
-    // ===== 安装未收场的提示文案 =====
-
-    /// 未收场的提示必须带上退出码，并在 shell 没接受拉起请求时点名「只能手动打开」——
-    /// 「已尝试拉起」与「连请求都没被接受」是两支唯一可行动的差别（弹框本身是模态的，
-    /// 不在单测覆盖范围）。
     #[test]
     fn settle_failure_message_carries_exit_code_and_relaunch_outcome() {
         assert_eq!(
@@ -754,8 +715,6 @@ mod tests {
         );
     }
 
-    /// 结果未知（等待超时/取码失败）不得编造退出码：拼成「退出码 0」会被读成
-    /// 「已经跑完了」，与「非 0 才表示未跑完」的判据直接矛盾。
     #[test]
     fn settle_failure_message_does_not_invent_exit_code_when_unknown() {
         for relaunched in [true, false] {
@@ -765,14 +724,6 @@ mod tests {
         }
     }
 
-    // ===== 安装器收场等待 =====
-
-    /// 用真实进程钉死「等收场 + 读退出码」这条 API 路径。
-    ///
-    /// 安装器本体没法在单测里跑（要真机、要 UAC），但 `InstallerProcess` 的等待与取码
-    /// 不依赖安装器：任意已退出进程都覆盖同一段代码，同时钉住两点——退出码**原样**取回
-    /// （非 0 正是「未成功收场」那条日志分支的判据），以及句柄所有权真的归本类型
-    /// （`into_raw_handle` 移交后由 Drop 唯一关闭）。
     #[test]
     fn test_wait_for_exit_code_reads_real_process_status() {
         use std::os::windows::io::IntoRawHandle;
@@ -787,8 +738,6 @@ mod tests {
             "已退出进程的退出码必须原样取回"
         );
     }
-
-    // ===== 锁定句柄重验（TOCTOU 防护） =====
 
     fn cache_test_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -815,8 +764,6 @@ mod tests {
 
     #[test]
     fn test_cached_reuse_rejects_tampered_content() {
-        // 模拟缓存文件在重新加锁前已被篡改：先按好内容算出期望哈希，再用坏内容覆盖文件，
-        // 锁定句柄重验必须拒绝构造（返回 None）。该用例不试图复现并发替换竞态。
         let path = cache_test_path("reject");
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, b"good-installer-payload").unwrap();
@@ -830,9 +777,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    // ===== 安装器兜底强杀筛选器（installer/kill-remnant.ps1） =====
-
-    /// PowerShell 单引号字符串字面量：内部单引号翻倍。路径可能含空格与中文。
     fn ps_single_quote(raw: &str) -> String {
         format!("'{}'", raw.replace('\'', "''"))
     }
@@ -864,17 +808,6 @@ mod tests {
             .any(|w| w == needle.as_bytes())
     }
 
-    /// 确定性筛选器验收：脚本不参与 cargo 构建，用构造记录直接跑 `-Processes` + `-DryRun`，
-    /// 钉死「目标路径 + 当前会话 + 可识别命令行」三项收窄。旧实现在安装器内联 PowerShell，
-    /// 没有任何一次真实执行的验收；本用例取代它，且不依赖「真的进入强杀分支」。
-    ///
-    /// 构造记录覆盖 6 个边界：(a) 三条全中 ⇒ 必须列出；(b) 命令行含 `--check-update`
-    /// （旧版更新协调者残留：不持单例互斥量却占用待覆写的 exe 映像，必须清掉）⇒
-    /// 必须列出；(c) 异会话、(d) 命令行取不到、(e) 另一目录的同名 exe、
-    /// (f) 可执行文件路径取不到 ⇒ 都必须不列出。(f) 是 `提案` 3 明列的
-    /// `ExecutablePath` 为 `$null` 边界。
-    /// 缺口（未实测，见提交说明）：`-DryRun` 之外的真杀路径与真实跨会话/跨目录进程
-    /// 需要真机安装才能验证，本用例只钉死筛选判据。
     #[test]
     fn test_kill_remnant_selector_scope() {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -898,7 +831,6 @@ mod tests {
 
         let target = r"C:\verify-target\traffic-monitor.exe";
         let other_dir = r"C:\verify-other\traffic-monitor.exe";
-        // 只用 ASCII 数字与 ASCII 路径构造记录，断言因此与输出编码无关。
         let records = format!(
             concat!(
                 r#"[{{"ProcessId":424242,"ExecutablePath":"{0}","CommandLine":"\"{0}\"","SessionId":{2}}}"#,

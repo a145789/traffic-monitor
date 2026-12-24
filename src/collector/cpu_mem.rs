@@ -1,5 +1,3 @@
-//! CPU 与内存使用率采集。
-
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::FILETIME;
@@ -26,10 +24,6 @@ pub fn reset_cpu_baseline() {
     CPU_BASELINE.with(|baseline| baseline.set(None));
 }
 
-/// 采样 `GetSystemTimes`，更新 `CPU_USAGE`。
-///
-/// 由 `TIMER_ID_CPU_MEM` 调用；首轮仅建立基线，不产生有效差分。
-/// API 调用失败或本周期差分为 0 时保持上次展示值不变。
 pub fn collect_cpu() {
     let mut idle_time = FILETIME::default();
     let mut kernel_time = FILETIME::default();
@@ -54,7 +48,6 @@ pub fn collect_cpu() {
     let user_time = filetime_to_u64(user_time);
 
     CPU_BASELINE.with(|baseline| {
-        // 首轮（或基线被重置后）只采样建基线：无历史即无有效差分。
         let Some(prev) = baseline.get() else {
             baseline.set(Some(CpuTimes {
                 idle: idle_time,

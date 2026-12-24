@@ -164,7 +164,6 @@ fn scan_subprocess_protocol(
                     }
                     if action == UpdateAction::ExitMain && !exit_signalled {
                         exit_signalled = true;
-                        // 收到即转发，不等子进程退出：主进程须抢在安装器拷贝前退净并让出 exe 映像句柄。
                         exit_forwarded = on_exit_main();
                     }
                 }
@@ -228,7 +227,6 @@ pub(crate) fn acquire_update_mutex() -> Option<crate::ffi_guard::MutexGuard> {
     })
 }
 
-/// 读取指定进程的创建时刻；读取失败返回 None（调用方按无法判定处理）。
 fn process_creation_time(process: HANDLE) -> Option<u64> {
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
@@ -262,7 +260,6 @@ enum ParentState {
 }
 
 impl ParentProbe {
-    /// 按父身份参数绑定；任一参数缺失即退化为「无父可查」。
     pub(super) fn bind(pid: Option<u32>, start: Option<u64>) -> Self {
         let (Some(pid), Some(start)) = (pid, start) else {
             return Self {
@@ -280,8 +277,6 @@ impl ParentProbe {
         let handle = match opened {
             Ok(handle) => handle,
             Err(e) => {
-                // 错误码取自 Err 自带的那份（crate 在 `BOOL → Err` 时已读过 last-error），
-                // 不再裸读一次；取不到裸码（None）落在下面的保守侧。
                 return Self {
                     state: if win32_code_from_hresult(e.code().0 as u32)
                         == Some(ERROR_INVALID_PARAMETER.0)
@@ -306,7 +301,6 @@ impl ParentProbe {
                 state: ParentState::Bound(handle),
             },
             Some(_) => {
-                // 创建时刻不相等：该号段已是别的进程，父进程其实早已退出。
                 // SAFETY: handle 由刚才成功的 OpenProcess 返回，此处是它唯一持有者，仅关闭一次。
                 unsafe {
                     let _ = CloseHandle(handle);
@@ -422,9 +416,6 @@ impl UpdateContext {
     }
 }
 
-/// worker 收尾：按 [`should_reset_update_progress`] 的结论复位进行中标志。
-///
-/// 判定本身抽成纯函数以便单测；本函数只负责把结论落到全局标志上。
 pub(super) fn reset_update_progress_after_check(outcome: &SubprocessOutcome) {
     if should_reset_update_progress(outcome.exit_signalled, outcome.exit_forwarded) {
         UPDATE_IN_PROGRESS.store(false, Ordering::Release);
@@ -491,8 +482,6 @@ mod tests {
 
     #[test]
     fn test_scan_exit_main_forwards_exactly_once() {
-        // forwards（回调次数）与 outcome.exit_forwarded（送达结果）是两个独立观测通道：
-        // 前者证明"只转发一次"，后者证明"转发成功被正确上报"，互不可推导。
         let (outcome, forwards) = scan(b"EXIT_MAIN\n");
         assert!(!outcome.is_error);
         assert!(!outcome.busy);
@@ -609,8 +598,6 @@ mod tests {
 
     #[test]
     fn test_parent_probe_rejects_reused_pid_by_creation_time() {
-        // 同一 PID、不同创建时刻（PID 复用场景）：必须判为已消失，
-        // 而不是「OpenProcess 成功就算父还在」。
         let (pid, start) = own_identity();
         let probe = ParentProbe::bind(Some(pid), Some(start ^ 0xFFFF));
         assert!(!probe.is_alive(), "创建时刻不符即父进程已消失");
@@ -618,7 +605,6 @@ mod tests {
 
     #[test]
     fn test_parent_probe_degrades_without_full_identity() {
-        // 参数缺失 ⇒ 无父可查，恒报存活：手工 `--check-update --manual` 绝不能被误杀。
         assert!(ParentProbe::bind(None, None).is_alive());
         let (pid, _) = own_identity();
         assert!(ParentProbe::bind(Some(pid), None).is_alive());
@@ -627,16 +613,13 @@ mod tests {
 
     #[test]
     fn test_update_context_r1_r2_boundary() {
-        // 无父可查时 R1 永不成立。
         let mut ctx = UpdateContext::new(None, None);
         assert!(!ctx.abandoned(), "无父可查不得判为放弃");
 
-        // 父已消失（创建时刻不符）⇒ R1 成立。
         let (pid, start) = own_identity();
         let mut gone = UpdateContext::new(Some(pid), Some(start ^ 0xFFFF));
         assert!(gone.abandoned(), "父已消失且未确认时应放弃");
 
-        // 用户确认后（R2 分界）不再受父进程是否还在影响。
         gone.mark_user_confirmed();
         assert!(!gone.abandoned(), "用户已确认后不得因父进程消失而放弃");
 
@@ -648,7 +631,7 @@ mod tests {
     fn test_named_mutex_reports_busy_then_releases() {
         // 用测试专属名字：真实运行中的更新子进程（本机可能正在跑小组件）持有的是
         // UPDATE_MUTEX_NAME，用同一个名字会让本用例偶发假红。
-        let name = format!("TrafficMonitor_Mutex_Test_{}\0", std::process::id());
+        let name = format!("TrafficMonitor_Mutex_Test_{}", std::process::id());
 
         // MutexGuard 释放计数的唯一并发构造点就是本用例（生产侧单例/更新锁无单测覆盖，
         // ffi_guard 内无互斥量用例），以下断言精确，不受并行测试干扰。
@@ -666,7 +649,6 @@ mod tests {
             "同名互斥量已存在时必须报占用（这就是 BUSY 的来源）"
         );
 
-        // 最后一个句柄关闭即销毁命名对象，同一名字可再次独占。
         drop(first);
         assert_eq!(
             crate::ffi_guard::MUTEX_GUARD_DROPS.load(Ordering::SeqCst),

@@ -8,13 +8,6 @@
 //! 运行（必须串行，全局状态跨用例共享）：
 //! `cargo test --locked -- --ignored --test-threads=1`
 //!
-//! Fixture 契约（用例间不互相污染靠它）：单个串行 RAII fixture，`setup()` 依次
-//! `ImmDisableIME`（首个顶层窗口之前，生产在 `main` 同样要求）、注册窗口类、
-//! `Renderer::new` + `set_renderer`、建看门狗与主窗口并登记 `CURRENT_MAIN_HWND`；
-//! `Drop` 按生产同样的顺序清理：先 `power::unregister_session_notification()`、
-//! `power::unregister_power_notifications()`（注销先于 `DestroyWindow`），再
-//! `remove_tray_icon()`、`DestroyWindow` 两个窗口、`take_renderer()`，最后把
-//! `DPI_DIRTY` / `MONITOR_FULLSCREEN` / 全局挂起位复位到干净态。
 //! 预处理条件不满足（本机无 Explorer/任务栏）时显式 panic 并给出可操作信息，
 //! 不用提前 `return` 的假跳过（Rust 无原生 skip，`return` 仍记 passed）。
 //!
@@ -104,7 +97,6 @@ impl Drop for Fixture {
         }
         crate::window::invalidate_last_rect();
         crate::renderer::take_renderer();
-        // 复位可变全局，下一串行用例从干净态开始（Drop 在断言之后跑，不掩盖结果）。
         crate::state::DPI_DIRTY.store(false, Ordering::Release);
         crate::state::MONITOR_FULLSCREEN.store(false, Ordering::Release);
         crate::state::SUSPEND_REASONS.resume(crate::state::SUSPEND_REASON_SYSTEM);

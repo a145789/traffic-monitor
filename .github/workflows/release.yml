@@ -82,8 +82,6 @@ jobs:
           Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/DIR="C:\Program Files\Inno Setup 7"' -Wait
 
       - name: Resolve ISCC path
-        # 唯一真值源：两段 ISCC 查找（语言文件目录定位、编译器调用）曾各写一份，
-        # 现收口到此一步，下游经 outputs 引用，不再各自枚举候选路径。
         id: iscc
         run: |
           $candidatePaths = @(
@@ -129,7 +127,6 @@ jobs:
       - name: Generate version.txt
         shell: bash
         env:
-          # 经 env 传入而非 ${{ }} 内插进脚本，与版本一致校验步骤同一口径（避免 tag 特殊字符注入）。
           VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
           INSTALLER="Output/TrafficMonitor-Setup-${VERSION}.exe"
@@ -298,5 +295,4 @@ jobs:
           # 两步各自都落在文档化用法上（发布 draft 就是 `--draft=false` 的官方示例），
           # 第二步执行时 release 已不是 draft，`--latest` 必然合法。
           gh release edit "${TAG}" --draft=false
-          # 到这一步才让 release 成为 latest；draft 期间 releases/latest 仍指向上一版本。
           gh release edit "${TAG}" --latest

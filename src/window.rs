@@ -1,5 +1,3 @@
-//! 窗口创建与任务栏嵌入：窗口类注册、主窗口创建、任务栏查找、嵌入与位置更新。
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{COLORREF, GetLastError, HWND, RECT, SetLastError, WIN32_ERROR};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -14,11 +12,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::config::{
-    COLOR_KEY, DISPLAY_HEIGHT, DISPLAY_WIDTH, GAP, WATCHDOG_CLASS, WINDOW_CLASS, WINDOW_TITLE,
+    APP_TITLE, COLOR_KEY, DISPLAY_HEIGHT, DISPLAY_WIDTH, GAP, WATCHDOG_CLASS, WINDOW_CLASS,
 };
 use crate::state::DPI_DIRTY;
 use crate::util::{
     AtomicHwnd, clear_failure, diag, dpi_scaled, log_event, module_instance, report_failure_once,
+    to_wide,
 };
 
 static TASKBAR_HWND: AtomicHwnd = AtomicHwnd::new();
@@ -61,16 +60,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// 失效任务栏位置缓存。
-/// 调用点即「几何提交路径」：`embed_in_taskbar` 成功与 DPI 恢复事务第 3 步。不失效的
-/// 后果是缓存里那份未生效的矩形被当成「已到位」，窗口永久停在旧尺寸而位图已是新 DPI。
 pub fn invalidate_last_rect() {
     LAST_RECT.with(|c| c.set(None));
 }
 
 fn register_class(class_name: &str, proc: WNDPROC, err: &str) -> Result<(), String> {
-    // 类名常量已含尾 NUL，直接编码后原样保留；指针仅在本次注册调用期间使用。
-    let class_wide: Vec<u16> = class_name.encode_utf16().collect();
+    let class_wide = to_wide(class_name);
     let hinstance = module_instance()?;
 
     let wnd_class = WNDCLASSEXW {
@@ -89,8 +84,6 @@ fn register_class(class_name: &str, proc: WNDPROC, err: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// 窗口创建参数：类名 / 标题 / 尺寸 / 样式。错误文案不再由调用方传来，
-/// 由 `create_window` 按类名统一生成（调用方不再既给上下文又交文案控制权）。
 struct WindowSpec<'a> {
     class_name: &'a str,
     title: &'a [u16],
@@ -101,8 +94,7 @@ struct WindowSpec<'a> {
 }
 
 fn create_window(spec: &WindowSpec) -> Result<HWND, String> {
-    // 类名常量已含尾 NUL，title 由调用方保证含尾 NUL；指针仅在本次创建调用期间使用。
-    let class_wide: Vec<u16> = spec.class_name.encode_utf16().collect();
+    let class_wide = to_wide(spec.class_name);
     let hinstance = module_instance()?;
 
     // SAFETY: 宽字符串缓冲区在 CreateWindowExW 返回前存活；title 含尾 NUL。
@@ -123,13 +115,7 @@ fn create_window(spec: &WindowSpec) -> Result<HWND, String> {
         )
     };
 
-    // 类名常量含尾 NUL，trim 后再嵌入文案。
-    hwnd.map_err(|e| {
-        format!(
-            "创建{}窗口失败: {e:?}",
-            spec.class_name.trim_end_matches('\0')
-        )
-    })
+    hwnd.map_err(|e| format!("创建{}窗口失败: {e:?}", spec.class_name))
 }
 
 pub fn register_window_class() -> Result<(), String> {
@@ -137,8 +123,7 @@ pub fn register_window_class() -> Result<(), String> {
 }
 
 pub fn create_main_window() -> Result<HWND, String> {
-    // WINDOW_TITLE 常量已含尾 NUL。
-    let window_name: Vec<u16> = WINDOW_TITLE.encode_utf16().collect();
+    let window_name = to_wide(APP_TITLE);
     let hwnd = create_window(&WindowSpec {
         class_name: WINDOW_CLASS,
         title: &window_name,
@@ -152,7 +137,6 @@ pub fn create_main_window() -> Result<HWND, String> {
     Ok(hwnd)
 }
 
-/// 注册看门狗窗口类：隐藏顶层消息窗口，唯一可靠的 TaskbarCreated 接收者。
 pub fn register_watchdog_class() -> Result<(), String> {
     register_class(
         WATCHDOG_CLASS,
@@ -176,7 +160,6 @@ pub fn create_watchdog_window() -> Result<HWND, String> {
         style: WS_OVERLAPPED,
         ex_style: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
     })?;
-    // 发布句柄供 update 等模块投递控制消息：它们不再快照易失效的主窗口句柄。
     WATCHDOG_HWND.store(hwnd);
     Ok(hwnd)
 }
@@ -204,7 +187,6 @@ pub fn get_taskbar_hwnd() -> Option<HWND> {
     hwnd
 }
 
-/// 重置任务栏句柄缓存（由 `TaskbarCreated` 消息触发）。
 pub fn invalidate_taskbar_cache() {
     TASKBAR_HWND.clear();
 }
@@ -233,7 +215,6 @@ pub fn effective_dpi(hwnd: HWND) -> u32 {
     pick_effective_dpi(taskbar_dpi, window_dpi)
 }
 
-/// 纯判定：任务栏 DPI 优先，其次主窗口 DPI，最后回落到 96（100% 缩放）。
 fn pick_effective_dpi(taskbar_dpi: u32, window_dpi: u32) -> u32 {
     if taskbar_dpi != 0 {
         taskbar_dpi
@@ -260,7 +241,6 @@ fn calc_widget_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
         GetWindowRect(h_taskbar, &mut rc_taskbar).ok()?;
     }
 
-    // 竖排任务栏：几何推导不成立，拒绝嵌入（见 is_horizontal_taskbar 的说明）。
     if !is_horizontal_taskbar(rc_taskbar) {
         return None;
     }
@@ -309,7 +289,6 @@ fn set_window_long_checked(
 /// `reembed_if_lost` 的周期重试必须静默，否则会退化成模态弹窗风暴。任何一环失败都会
 /// 留下不可见或不可用的半嵌入窗口，故全程不置 `EMBEDDED`。
 pub fn embed_in_taskbar(hwnd: HWND) -> Result<(), String> {
-    // 先清位：序列中途失败时状态位必须保持 false，让周期守卫继续重试。
     EMBEDDED.store(false, Ordering::Release);
 
     let (display_x, display_y, display_width, display_height) = calc_widget_rect(hwnd)
@@ -330,7 +309,6 @@ pub fn embed_in_taskbar(hwnd: HWND) -> Result<(), String> {
         // SetLastError 协议，见下方。
         SetParent(hwnd, Some(h_taskbar)).map_err(|e| format!("SetParent 嵌入任务栏失败: {e:?}"))?;
 
-        // 样式覆盖走 `set_window_long_checked` 的失败判别协议；五步顺序见上。
         set_window_long_checked(
             hwnd,
             GWL_STYLE,
@@ -439,16 +417,12 @@ pub fn reembed_if_lost(hwnd: HWND) -> bool {
     }
 }
 
-/// 记录本轮失败：同一原因只记首条，原因变化才再记一条；日志在状态提交后写，
-/// 保证「写日志失败」不会反过来影响去重状态。
 fn report_reembed_failure(reason: &str) {
     if report_failure_once(&LAST_REEMBED_FAILURE, reason) {
         log_event!("周期重嵌入任务栏失败: {reason}");
     }
 }
 
-/// 清空上次失败原因（成功或本就已嵌入）。与 `report_reembed_failure` 共用同一份状态，
-/// 这是「恢复后再失败仍要记一条」的前提。
 fn clear_reembed_failure() {
     clear_failure(&LAST_REEMBED_FAILURE);
 }
@@ -519,8 +493,6 @@ pub fn update_taskbar_position(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! 只覆盖纯判定：`position_flags` 的标志选择、位置缓存的失效，以及任务栏方向判据。
-    //! 真实窗口行为不在本模块单测范围内。
 
     use super::{
         LAST_RECT, LAST_REEMBED_FAILURE, clear_reembed_failure, invalidate_last_rect,
@@ -531,7 +503,6 @@ mod tests {
 
     #[test]
     fn test_calc_widget_rect_rejects_vertical_taskbar() {
-        // 竖排任务栏（屏幕左/右侧）：高度远大于宽度，几何推导不成立，必须拒绝。
         let vertical = RECT {
             left: 0,
             top: 0,
@@ -539,7 +510,6 @@ mod tests {
             bottom: 1080,
         };
         assert!(!is_horizontal_taskbar(vertical));
-        // 横向任务栏（屏幕底部）：宽度远大于高度，必须继续放行——判据不能误伤正常布局。
         let horizontal = RECT {
             left: 0,
             top: 1040,
@@ -551,8 +521,6 @@ mod tests {
 
     #[test]
     fn dpi_size_lock_keeps_window_size() {
-        // 尺寸被锁（脏位或位图 DPI 落后）期间只改位置：尺寸由 DPI 事务提交，
-        // 定位路径不得越权改尺寸。
         assert!(position_flags(true).contains(SWP_NOSIZE));
         assert!(!position_flags(false).contains(SWP_NOSIZE));
         // 两个分支都必须保持「不改 Z 序」，否则面板会被拉到任务栏图标之上/之下。
@@ -562,11 +530,8 @@ mod tests {
 
     #[test]
     fn effective_dpi_prefers_taskbar_then_window_then_baseline() {
-        // 任务栏 DPI 是权威来源：主窗口是它的跨进程子窗口，自身 DPI 可能陈旧。
         assert_eq!(pick_effective_dpi(144, 96), 144);
-        // 任务栏暂不可得（Explorer 重启间隙）时回退主窗口 DPI，不能直接掉到 96。
         assert_eq!(pick_effective_dpi(0, 120), 120);
-        // 两者都取不到时回落到 96 基准：零 DPI 会推出零尺寸，绝不允许进入几何推导。
         assert_eq!(pick_effective_dpi(0, 0), 96);
     }
 
@@ -579,8 +544,6 @@ mod tests {
 
     #[test]
     fn reembed_failure_state_is_cleared_on_recovery() {
-        // 状态与日志共用一份「上次失败原因」：清空后必须真的回到未失败状态，
-        // 否则下次失败会被误判为重复而静默。
         clear_reembed_failure();
         report_reembed_failure("嵌入失败");
         assert_eq!(
