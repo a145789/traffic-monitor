@@ -1,7 +1,7 @@
 [Setup]
 AppName=Traffic Monitor
 #ifndef AppVersionOverride
-AppVersion=1.8.1
+AppVersion=1.9.0
 #else
 AppVersion={#AppVersionOverride}
 #endif
