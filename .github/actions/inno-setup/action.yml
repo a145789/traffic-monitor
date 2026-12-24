@@ -1,0 +1,65 @@
+name: Inno Setup
+description: 安装并缓存 Inno Setup 7.1.1（check / release 共用），输出 ISCC.exe 路径
+
+outputs:
+  iscc:
+    description: ISCC.exe 完整路径
+    value: ${{ steps.resolve.outputs.path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Inno Setup
+      id: cache-is
+      uses: actions/cache@v6
+      with:
+        path: |
+          C:\Program Files\Inno Setup 7
+        key: innosetup-7.1.1
+
+    - name: Install Inno Setup 7.1.1
+      if: steps.cache-is.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $url = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
+        $installer = "$env:TEMP\innosetup-7.1.1-x64.exe"
+        # 版本与 SHA-256 双固定，不匹配即失败。
+        $expectedHash = "8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0"
+        Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
+        $actualHash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash
+        if ($actualHash -ne $expectedHash) {
+          Write-Error "Inno Setup hash mismatch: expected $expectedHash, actual $actualHash"
+          exit 1
+        }
+        $proc = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/DIR="C:\Program Files\Inno Setup 7"' -Wait -PassThru
+        if ($proc.ExitCode -ne 0) {
+          Write-Error "Inno Setup installer exited with code $($proc.ExitCode)"
+          exit 1
+        }
+
+    - name: Resolve ISCC path
+      id: resolve
+      shell: pwsh
+      run: |
+        $candidatePaths = @(
+          "C:\Program Files\Inno Setup 7",
+          "C:\Program Files (x86)\Inno Setup 7"
+        )
+        $innoPath = ""
+        foreach ($path in $candidatePaths) {
+          if (Test-Path "$path\ISCC.exe") {
+            $innoPath = $path
+            break
+          }
+        }
+        if (-not $innoPath) {
+          $isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if ($isccCmd) {
+            $innoPath = Split-Path -Parent $isccCmd.Source
+          }
+        }
+        if (-not $innoPath) {
+          Write-Error "ISCC.exe not found!"
+          exit 1
+        }
+        "path=$innoPath\ISCC.exe" >> $env:GITHUB_OUTPUT

@@ -14,6 +14,12 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -24,6 +30,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Validate release tag ref
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            echo "Release workflow must run on a tag ref, got ${GITHUB_REF_TYPE}:${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          if ! [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag format: ${GITHUB_REF_NAME} (expected vX.Y.Z)" >&2
+            exit 1
+          fi
 
       - name: Extract version from tag
         id: version
@@ -45,6 +63,21 @@ jobs:
             exit 1
           fi
 
+      # 在编译前早失败：目标 tag 若已 publish，不允许覆盖或白耗构建时间。
+      - name: Guard against published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if IS_DRAFT="$(gh release view "${TAG}" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "${IS_DRAFT}" != "true" ]; then
+              echo "Release ${TAG} 已 publish，拒绝重复运行 release workflow。" >&2
+              exit 1
+            fi
+          fi
+
       - uses: ./.github/actions/rust-setup
         with:
           cache-key: release
@@ -55,71 +88,17 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
-      - name: Cache Inno Setup
-        id: cache-is
-        uses: actions/cache@v6
-        with:
-          path: |
-            C:\Program Files\Inno Setup 7
-          key: innosetup-7.1.0
+      - name: Check release imports (no winhttp/bcrypt in standard imports)
+        shell: pwsh
+        run: ./scripts/check-imports.ps1
 
-      - name: Install Inno Setup 7.1.0
-        if: steps.cache-is.outputs.cache-hit != 'true'
-        run: |
-          $url = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe"
-          $installer = "$env:TEMP\innosetup-7.1.0-x64.exe"
-          # 原料 pin：版本 + SHA-256 双固定，不匹配即失败。
-          $expectedHash = "0362A383ED217D4C4239B5933866DD96D3EB2102737DA92F80F6057A4B40DF2F"
-          Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
-          $actualHash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash
-          if ($actualHash -ne $expectedHash) {
-            Write-Error "Inno Setup 安装包哈希不匹配: 预期 $expectedHash, 实际 $actualHash"
-            exit 1
-          }
-          Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/DIR="C:\Program Files\Inno Setup 7"' -Wait
-
-      - name: Resolve ISCC path
-        id: iscc
-        run: |
-          $candidatePaths = @(
-            "C:\Program Files\Inno Setup 7",
-            "C:\Program Files (x86)\Inno Setup 7"
-          )
-          $innoPath = ""
-          foreach ($path in $candidatePaths) {
-            if (Test-Path "$path\ISCC.exe") {
-              $innoPath = $path
-              break
-            }
-          }
-          if (-not $innoPath) {
-            $isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-            if ($isccCmd) {
-              $innoPath = Split-Path -Parent $isccCmd.Source
-            }
-          }
-          if (-not $innoPath) {
-            Write-Error "ISCC.exe not found!"
-            exit 1
-          }
-          "path=$innoPath\ISCC.exe" >> $env:GITHUB_OUTPUT
-          "dir=$innoPath" >> $env:GITHUB_OUTPUT
-
-      - name: Download Chinese language file
-        if: steps.cache-is.outputs.cache-hit != 'true'
-        run: |
-          $innoPath = "${{ steps.iscc.outputs.dir }}"
-          $langDir = Join-Path $innoPath "Languages"
-          if (-not (Test-Path $langDir)) {
-            New-Item -ItemType Directory -Force -Path $langDir
-          }
-          # 语言文件 pin 到 40 位 commit SHA。
-          $url = "https://raw.githubusercontent.com/kira-96/Inno-Setup-Chinese-Simplified-Translation/1ff90acc4ed4aee82b1cda43253243deee3daed4/ChineseSimplified.isl"
-          Invoke-WebRequest -Uri $url -OutFile (Join-Path $langDir "ChineseSimplified.isl") -UseBasicParsing
+      - name: Setup Inno Setup
+        id: inno
+        uses: ./.github/actions/inno-setup
 
       - name: Compile installer
-        run: |
-          & "${{ steps.iscc.outputs.path }}" installer.iss
+        shell: pwsh
+        run: '& "${{ steps.inno.outputs.iscc }}" installer.iss'
 
       - name: Generate version.txt
         shell: bash
@@ -130,8 +109,26 @@ jobs:
           HASH=$(sha256sum "$INSTALLER" | cut -d' ' -f1 | tr 'a-z' 'A-Z')
           printf "%s\n%s\n" "$VERSION" "$HASH" > version.txt
 
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          EXE="target/release/traffic-monitor.exe"
+          INSTALLER="Output/TrafficMonitor-Setup-${VERSION}.exe"
+          EXE_HASH=$(sha256sum "$EXE" | cut -d' ' -f1 | tr 'a-z' 'A-Z')
+          INST_HASH=$(sha256sum "$INSTALLER" | cut -d' ' -f1 | tr 'a-z' 'A-Z')
+          printf "%s  traffic-monitor.exe\n%s  TrafficMonitor-Setup-%s.exe\n" "$EXE_HASH" "$INST_HASH" "$VERSION" > SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            target/release/traffic-monitor.exe
+            Output/TrafficMonitor-Setup-${{ steps.version.outputs.VERSION }}.exe
+
       # 自生成 release notes（原生 --generate-notes 会漏直接 push 到 main 的提交），
-      # 过滤 release/docs/ci/test/chore（含带 scope 写法）。
+      # 过滤 release/docs/ci/test/chore/build（含带 scope 写法）。
       - name: Generate release notes
         shell: bash
         env:
@@ -150,9 +147,10 @@ jobs:
               --jq '.commits[]
                 | (.commit.message | split("\n")) as $lines
                 | $lines[0] as $subject
-                | select(($subject | test("^(release|docs|ci|test|chore)(\\([^)]*\\))?: ")) | not)
+                | select(($subject | test("^(release|docs|ci|test|chore|build)(\\([^)]*\\))?: ")) | not)
                 | (if ($subject | test("^Merge pull request #[0-9]+ ")) and (($lines | length) > 2)
-                   then $lines[2] else $subject end) as $title
+                   then $lines[2] else $subject end) as $raw_title
+                | ($raw_title | sub(" \\(#[0-9]+\\)$"; "")) as $title
                 | select($title != "")
                 | (if ($subject | test("\\(#[0-9]+\\)$")) then ($subject | capture("\\(#(?<pr>[0-9]+)\\)$").pr)
                    elif ($subject | test("^Merge pull request #[0-9]+")) then ($subject | capture("^Merge pull request #(?<pr>[0-9]+)").pr)
@@ -162,7 +160,6 @@ jobs:
                 | @tsv' |
             while IFS=$'\t' read -r title author sha pr; do
               title="${title%$'\r'}" author="${author%$'\r'}" sha="${sha%$'\r'}" pr="${pr%$'\r'}"
-              title="${title% (*)}"
               if [[ "$pr" =~ ^[0-9]+$ ]]; then
                 echo "* ${title} by @${author} in https://github.com/${GITHUB_REPOSITORY}/pull/${pr}"
               else
@@ -175,7 +172,7 @@ jobs:
           echo "----- release_notes.md -----"
           cat release_notes.md
 
-      # 顺序：draft → 上传三资产 → 校验 → publish，避免提前成为 latest 产生 404 窗口。
+      # 顺序：draft → 上传资产 → 校验 → publish，避免提前成为 latest 产生 404 窗口。
       - name: Create draft release
         shell: bash
         env:
@@ -205,6 +202,7 @@ jobs:
             "target/release/traffic-monitor.exe#traffic-monitor.exe"
             "Output/TrafficMonitor-Setup-${VERSION}.exe#TrafficMonitor-Setup-${VERSION}.exe"
             "version.txt#version.txt"
+            "SHA256SUMS.txt#SHA256SUMS.txt"
           )
 
           if [ "${REPAIR:-false}" = "true" ]; then
@@ -241,7 +239,7 @@ jobs:
 
           # 须使用 gh 而非 gh api releases/tags（REST 看不到 draft，gh 内部有 GraphQL 回落）。
           LIST="$(gh release view "${TAG}" --json assets --jq '.assets[].name' | sort)"
-          for name in "traffic-monitor.exe" "TrafficMonitor-Setup-${VERSION}.exe" "version.txt"; do
+          for name in "traffic-monitor.exe" "TrafficMonitor-Setup-${VERSION}.exe" "version.txt" "SHA256SUMS.txt"; do
             if ! printf '%s\n' "${LIST}" | grep -Fxq "${name}"; then
               echo "资产缺失: ${name}" >&2
               exit 1
@@ -262,7 +260,7 @@ jobs:
             echo "version.txt 哈希=${REMOTE_HASH} 与安装包实际哈希=${LOCAL_HASH} 不一致" >&2
             exit 1
           fi
-          echo "三个资产齐备，version.txt 与安装包哈希一致。"
+          echo "四个资产齐备，version.txt 与安装包哈希一致。"
 
       - name: Publish release
         shell: bash
